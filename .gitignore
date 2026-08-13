@@ -26,6 +26,14 @@ backend/*.db-*
 coverage.out
 
 # Frontend
+/package.json
+/package-lock.json
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.expo/
+.metro-cache/
 frontend/node_modules/
 frontend/.expo/
 frontend/dist/
@@ -40,3 +48,4 @@ build/
 dist/
 *.exe
 *.out
+node_modules/.bin/dotslash

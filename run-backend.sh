@@ -21,7 +21,13 @@ fi
 
 export BITBITES_ADDR="${BITBITES_ADDR:-:8080}"
 export BITBITES_DATA_DIR="${BITBITES_DATA_DIR:-data}"
+BITBITES_PORT="${BITBITES_ADDR##*:}"
+if [ -z "${BITBITES_PORT}" ] || [ "${BITBITES_PORT}" = "${BITBITES_ADDR}" ]; then
+  BITBITES_PORT="8080"
+fi
 
 echo "Backend directory: $(pwd)"
 echo "Starting BitBites backend on ${BITBITES_ADDR}"
+echo "Local health check: http://localhost:${BITBITES_PORT}/api/health"
+echo "Run ./show-network.sh in another terminal for the exact phone URL."
 go run ./cmd/bitbites-server

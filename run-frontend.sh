@@ -20,14 +20,34 @@ if ! command -v npm >/dev/null 2>&1; then
 fi
 
 export EXPO_PUBLIC_API_URL="${EXPO_PUBLIC_API_URL:-http://localhost:8080}"
+if [ -n "${EXPO_HOST:-}" ]; then
+  HOST_MODE="${EXPO_HOST}"
+elif [ -r /proc/version ] && grep -qi microsoft /proc/version; then
+  HOST_MODE="tunnel"
+else
+  HOST_MODE="lan"
+fi
+export EXPO_CLEAR_CACHE="${EXPO_CLEAR_CACHE:-1}"
 
 echo "Frontend directory: $(pwd)"
 echo "API URL: ${EXPO_PUBLIC_API_URL}"
+echo "Expo host mode: ${HOST_MODE}"
+echo "Clear Metro cache: ${EXPO_CLEAR_CACHE}"
+
+if [ "${EXPO_PUBLIC_API_URL}" = "http://localhost:8080" ] && [ "${HOST_MODE}" != "localhost" ]; then
+  echo "Note: Expo Go on your phone cannot call localhost on your computer."
+  echo "Run ./show-network.sh from the repo root and use its recommended frontend command."
+fi
 
 if [ ! -d node_modules ] || [ ! -x node_modules/.bin/expo ]; then
   echo "Installing frontend dependencies..."
   npm install
 fi
 
+echo "Project Expo version: $(npm run --silent expo:version)"
 echo "Starting BitBites frontend with API ${EXPO_PUBLIC_API_URL}"
-npm run start
+if [ "${EXPO_CLEAR_CACHE}" = "1" ]; then
+  npm run start -- --host "${HOST_MODE}" --clear
+else
+  npm run start -- --host "${HOST_MODE}"
+fi

@@ -21,5 +21,7 @@ fi
 echo "Frontend directory: $(pwd)"
 echo "Installing frontend dependencies..."
 npm install
+npm ls babel-preset-expo >/dev/null
 
+echo "Project Expo version: $(npm run --silent expo:version)"
 echo "Frontend install complete."
