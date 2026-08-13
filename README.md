@@ -20,6 +20,14 @@ go run ./cmd/bitbites-server
 
 Default API URL: `http://localhost:8080`
 
+Or from the repo root:
+
+```bash
+chmod +x *.sh
+./install-backend.sh
+./run-backend.sh
+```
+
 ## Frontend
 
 ```bash
@@ -33,3 +41,17 @@ Set `EXPO_PUBLIC_API_URL` if the app needs to reach the Pi or another machine:
 ```bash
 EXPO_PUBLIC_API_URL=http://192.168.1.50:8080 npm start
 ```
+
+Or from the repo root:
+
+```bash
+chmod +x *.sh
+./install-frontend.sh
+EXPO_PUBLIC_API_URL=http://192.168.1.50:8080 ./run-frontend.sh
+```
+
+When using WSL, install Go and Node.js/npm inside Ubuntu. Windows-installed tools are not always available inside WSL.
+
+## Planning
+
+Project tasks, progress notes, bug tracking, and milestone checklists live in `planner/`.
