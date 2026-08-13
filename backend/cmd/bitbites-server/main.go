@@ -7,19 +7,28 @@ import (
 	"path/filepath"
 
 	"bitbites/backend/internal/auth"
+	"bitbites/backend/internal/files"
 )
 
 func main() {
 	addr := env("BITBITES_ADDR", ":8080")
 	dataDir := env("BITBITES_DATA_DIR", filepath.Join("data"))
 
-	store, err := auth.NewFileStore(filepath.Join(dataDir, "auth.json"))
+	store, err := auth.NewStore(filepath.Join(dataDir, "auth.db"), filepath.Join(dataDir, "auth.json"))
 	if err != nil {
 		log.Fatalf("auth store: %v", err)
 	}
+	defer store.Close()
+
+	fileStore, err := files.NewStore(filepath.Join(dataDir, "files.db"), filepath.Join(dataDir, "files"))
+	if err != nil {
+		log.Fatalf("files store: %v", err)
+	}
+	defer fileStore.Close()
 
 	mux := http.NewServeMux()
 	auth.RegisterRoutes(mux, store)
+	files.RegisterRoutes(mux, fileStore, store)
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		auth.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})

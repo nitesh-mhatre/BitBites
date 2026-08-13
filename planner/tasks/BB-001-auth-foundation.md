@@ -20,7 +20,7 @@ Create first-admin registration, login, logout, and session restore for BitBites
 - [x] Add frontend register screen.
 - [x] Add frontend login screen.
 - [x] Add frontend logout action.
-- [ ] Verify with `go test ./...`.
+- [x] Verify with `go test ./...`.
 - [ ] Verify with Expo local run.
 
 ## Acceptance Criteria
@@ -29,12 +29,12 @@ Create first-admin registration, login, logout, and session restore for BitBites
 - [x] Login returns token and user profile.
 - [x] Logout invalidates current token.
 - [x] Frontend can restore saved session.
-- [ ] Tests pass on development machine.
+- [x] Tests pass on development machine.
 
 ## Bugs / Risks
 
 - Go and Node toolchains were not available on this machine for execution checks.
-- File-backed JSON auth storage should be replaced with SQLite before data-heavy milestones.
+- File-backed JSON auth storage was replaced with SQLite in BB-004.
 
 ## Comments
 

@@ -2,6 +2,29 @@ export type AuthUser = {
   id: number;
   username: string;
   isAdmin: boolean;
+  storageQuotaMB: number;
+  createdAt: string;
+};
+
+export type UserUpdate = {
+  username?: string;
+  password?: string;
+  isAdmin?: boolean;
+  storageQuotaMB?: number;
+};
+
+export type ResetDataResult = {
+  reset: boolean;
+  filesRemoved: number;
+  message: string;
+};
+
+export type BackedUpFile = {
+  id: number;
+  userId: number;
+  name: string;
+  contentType: string;
+  size: number;
   createdAt: string;
 };
 
@@ -73,4 +96,65 @@ export async function me(token: string) {
 
 export async function logout(token: string) {
   return request<void>("/api/auth/logout", { method: "POST" }, token);
+}
+
+export async function listUsers(token: string) {
+  return request<{ users: AuthUser[] }>("/api/admin/users", {}, token);
+}
+
+export async function deleteUser(token: string, id: number) {
+  return request<void>(`/api/admin/users/${id}`, { method: "DELETE" }, token);
+}
+
+export async function updateUser(token: string, id: number, update: UserUpdate) {
+  return request<{ user: AuthUser }>(
+    `/api/admin/users/${id}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(update)
+    },
+    token
+  );
+}
+
+export async function resetUserData(token: string, id: number) {
+  return request<ResetDataResult>(`/api/admin/users/${id}/reset-data`, { method: "POST" }, token);
+}
+
+export async function listFiles(token: string) {
+  return request<{ files: BackedUpFile[] }>("/api/files", {}, token);
+}
+
+export async function uploadFile(
+  token: string,
+  file: { uri: string; name: string; mimeType: string }
+) {
+  const formData = new FormData();
+  formData.append("file", {
+    uri: file.uri,
+    name: file.name,
+    type: file.mimeType
+  } as unknown as Blob);
+
+  const response = await fetch(`${API_URL}/api/files`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`
+    },
+    body: formData
+  });
+
+  const payload = await response.json();
+  if (!response.ok) {
+    throw new Error(payload.error ?? "Upload failed");
+  }
+  return payload as { file: BackedUpFile };
+}
+
+export async function deleteFile(token: string, id: number) {
+  return request<void>(`/api/files/${id}`, { method: "DELETE" }, token);
+}
+
+export function fileContentUrl(id: number) {
+  return `${API_URL}/api/files/${id}/content`;
 }

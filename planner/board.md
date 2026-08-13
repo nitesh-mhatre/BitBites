@@ -8,8 +8,13 @@
 
 ## Ready
 
+- None.
+
+## Review
+
 - [BB-004 SQLite Auth Storage](tasks/BB-004-sqlite-auth-storage.md)
 - [BB-005 Admin User Management](tasks/BB-005-admin-user-management.md)
+- [BB-009 Admin User Editing & Storage Quota](tasks/BB-009-admin-user-editing.md)
 
 ## Backlog
 
@@ -18,10 +23,6 @@
 - [BB-008 Gallery Shell](tasks/BB-008-gallery-shell.md)
 
 ## Blocked
-
-- None.
-
-## Review
 
 - None.
 
