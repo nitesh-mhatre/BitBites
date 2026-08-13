@@ -1,0 +1,42 @@
+# OS/editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+logs/
+
+# Backend
+backend/bin/
+backend/tmp/
+backend/data/
+backend/*.db
+backend/*.db-*
+
+# Go
+*.test
+coverage.out
+
+# Frontend
+frontend/node_modules/
+frontend/.expo/
+frontend/dist/
+frontend/web-build/
+frontend/.metro-cache/
+frontend/npm-debug.log*
+frontend/yarn-debug.log*
+frontend/yarn-error.log*
+
+# Build artifacts
+build/
+dist/
+*.exe
+*.out
