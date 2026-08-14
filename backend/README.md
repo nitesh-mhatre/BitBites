@@ -14,7 +14,9 @@ The server listens on `:8080` by default. Override with:
 BITBITES_ADDR=:8081 go run ./cmd/bitbites-server
 ```
 
-Auth data is stored at `backend/data/auth.json` by default.
+Auth data is stored in a SQLite database at `backend/data/auth.db` by default. On first start, any existing `backend/data/auth.json` from the old file-backed store is imported automatically so existing accounts keep working.
+
+Uploaded file metadata lives in `backend/data/files.db`, and file bytes are stored under `backend/data/files/{userID}/{fileID}` (one directory per user, so an upload can never escape the data root).
 
 ## Auth API
 
@@ -23,3 +25,30 @@ Auth data is stored at `backend/data/auth.json` by default.
 - `POST /api/auth/login` returns `{ token, user }`.
 - `GET /api/auth/me` returns the current user for a bearer token.
 - `POST /api/auth/logout` revokes the current bearer token.
+
+## Admin API (admin bearer token required)
+
+- `GET /api/admin/users` lists all users (no password hashes).
+- `PATCH /api/admin/users/{id}` edits a user: `username`, `password`, `isAdmin`, `storageQuotaMB` (MB, 0 = unlimited). Demoting the last admin or changing your own role is rejected.
+- `DELETE /api/admin/users/{id}` deletes a user and their sessions.
+- `POST /api/admin/users/{id}/reset-data` wipes a user's backed-up data (stub until file storage lands in BB-006).
+
+## Files API (bearer token required, scoped to the current user)
+
+- `POST /api/files` uploads a file as a `multipart/form-data` field named `file`. Returns the stored file record. A per-user `storageQuotaMB` (0 = unlimited) is enforced, and a single upload is capped at 1 GiB.
+- `GET /api/files` lists the current user's files (newest first).
+- `GET /api/files/{id}/content` streams the file bytes (`Content-Type` from the upload). On web, a `?token=` query parameter is accepted as an alternative to the Authorization header so `<img>` tags can load authenticated content.
+- `DELETE /api/files/{id}` deletes the file and its bytes.
+
+## File record
+
+```json
+{
+  "id": 1,
+  "userId": 1,
+  "name": "photo.jpg",
+  "contentType": "image/jpeg",
+  "size": 12345,
+  "createdAt": "2026-08-13T18:51:17.544744162Z"
+}
+```

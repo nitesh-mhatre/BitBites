@@ -1,9 +1,38 @@
 # Progress Log
 
+## 2026-08-14
+
+Status: `In Progress`
+
+- Implemented BB-007: backup job queue.
+- Backend: new `internal/backup` package (SQLite metadata in `data/backups.db`). Job statuses (queued/running/completed/failed) and item statuses (pending/processing/completed/failed) with per-item error messages. Endpoints `POST /api/backups` (enqueue with item list) and `GET /api/backups` / `GET /api/backups/{id}` (job list with progress counts + detail with items), all bearer-token scoped to the requesting user.
+- Worker: placeholder loop claims one queued job at a time and walks items sequentially (low concurrency for the Pi), marking each item completed; a `ProcessItem` hook is where real backup logic plugs in later. On startup, in-flight jobs/items are reset to queued/pending so interrupted backups resume, and completed items are skipped.
+- Verified with `go test ./...`, `go vet`, and a live server smoke test of the enqueue → progress → completed flow.
+
 ## 2026-08-13
 
 Status: `In Progress`
 
+- Implemented BB-006: file upload API and wired the Gallery tab to it.
+- Backend: new `internal/files` package (SQLite metadata in `data/files.db`, bytes under `data/files/{userID}/{id}`), authenticated upload/list/content/delete endpoints scoped per user, 1 GiB per-file cap, per-user storage-quota enforcement, and `?token=` fallback on the content endpoint for web `<img>` loading.
+- Frontend: upgraded tabs to `@react-navigation/bottom-tabs` (Home, Gallery, Documents, Music, Settings, Admin-for-admins) with Ionicons; Gallery screen picks photos from the device via `expo-image-picker`, uploads them to the server, and shows a server photo grid with per-photo delete and pull-to-refresh.
+- Verified with `go test ./...`, `go vet`, `tsc --noEmit`, an Expo bundle export, and a live server smoke test of the full upload/list/content/delete flow.
+- Implemented BB-009: admin user editing & storage quota.
+- Backend: `PATCH /api/admin/users/{id}` (username/password/isAdmin/storageQuotaMB) and `POST /api/admin/users/{id}/reset-data` (stub for BB-006), schema migration v2 adds `storage_quota_mb`.
+- Guards: cannot demote the last admin, cannot change your own role, cannot delete yourself.
+- Frontend: edit modal (username, password, admin switch, quota) + reset-data action in the admin screen; each row shows quota.
+- Improved login/register UI: logo badge, card form with shadows, show/hide password toggle.
+- Verified with `go test ./...`, `go vet`, `tsc --noEmit`, and live server smoke test.
+- Implemented BB-005: admin user management.
+- Backend: added `GET /api/admin/users` and `DELETE /api/admin/users/{id}` (admin-only, with last-admin and self-delete guards); create-user reuses token-scoped `/api/auth/register`.
+- Frontend: added admin screen (user list, create-user form, delete actions) reachable from Home for admins; no new navigation dependency.
+- Added HTTP permission tests; `go test ./...`, `go vet`, and `tsc --noEmit` all pass.
+- Implemented BB-004: replaced file-backed auth store with SQLite.
+- Added `modernc.org/sqlite` (pure-Go, no CGO) and rewrote `internal/auth/store.go` as a SQLite `Store`.
+- Added users/sessions schema with a `PRAGMA user_version` migration runner.
+- Added one-time import of existing `data/auth.json` (preserves the current `nitesh` admin account on first boot).
+- Rewrote store tests as SQLite integration tests; `go test ./...` and `go vet` pass.
+- Smoke-tested the live server: bootstrap, 401 on bad login, 403 on unauthenticated register all correct.
 - Created initial BitBites auth milestone scaffold.
 - Added Go backend structure with register, login, logout, and current-user endpoints.
 - Added Expo frontend structure with register, login, session restore, and logout screens.

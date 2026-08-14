@@ -1,7 +1,32 @@
+import { Platform } from "react-native";
+
 export type AuthUser = {
   id: number;
   username: string;
   isAdmin: boolean;
+  storageQuotaMB: number;
+  createdAt: string;
+};
+
+export type UserUpdate = {
+  username?: string;
+  password?: string;
+  isAdmin?: boolean;
+  storageQuotaMB?: number;
+};
+
+export type ResetDataResult = {
+  reset: boolean;
+  filesRemoved: number;
+  message: string;
+};
+
+export type BackedUpFile = {
+  id: number;
+  userId: number;
+  name: string;
+  contentType: string;
+  size: number;
   createdAt: string;
 };
 
@@ -73,4 +98,98 @@ export async function me(token: string) {
 
 export async function logout(token: string) {
   return request<void>("/api/auth/logout", { method: "POST" }, token);
+}
+
+export async function listUsers(token: string) {
+  return request<{ users: AuthUser[] }>("/api/admin/users", {}, token);
+}
+
+export async function deleteUser(token: string, id: number) {
+  return request<void>(`/api/admin/users/${id}`, { method: "DELETE" }, token);
+}
+
+export async function updateUser(token: string, id: number, update: UserUpdate) {
+  return request<{ user: AuthUser }>(
+    `/api/admin/users/${id}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(update)
+    },
+    token
+  );
+}
+
+export async function resetUserData(token: string, id: number) {
+  return request<ResetDataResult>(`/api/admin/users/${id}/reset-data`, { method: "POST" }, token);
+}
+
+export async function listFiles(token: string) {
+  return request<{ files: BackedUpFile[] }>("/api/files", {}, token);
+}
+
+export async function uploadFile(
+  token: string,
+  file: { uri: string; name: string; mimeType: string; file?: File },
+  expectedSize?: number
+) {
+  const formData = new FormData();
+  if (Platform.OS === "web") {
+    // On web, FormData cannot stream a {uri, name, type} object the way it can
+    // on native — the browser would stringify it and the server would store a
+    // few bytes of garbage instead of the photo. Append a real File/Blob.
+    const pickedFile = file.file;
+    if (pickedFile) {
+      formData.append("file", pickedFile, file.name);
+    } else {
+      const response = await fetch(file.uri);
+      const blob = await response.blob();
+      formData.append("file", new File([blob], file.name, { type: file.mimeType }));
+    }
+  } else {
+    formData.append("file", {
+      uri: file.uri,
+      name: file.name,
+      type: file.mimeType
+    } as unknown as Blob);
+  }
+
+  const response = await fetch(`${API_URL}/api/files`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`
+    },
+    body: formData
+  });
+
+  const payload = await response.json();
+  if (!response.ok) {
+    throw new Error(payload.error ?? "Upload failed");
+  }
+
+  const created = payload as { file: BackedUpFile };
+  // Verify the bytes actually made it: the server stores exactly what was sent.
+  if (created.file.size <= 0) {
+    throw new Error(
+      "Upload failed: the server stored an empty file, so no photo data was transferred."
+    );
+  }
+  if (typeof expectedSize === "number" && expectedSize > 0 && created.file.size !== expectedSize) {
+    throw new Error(
+      `Upload verification failed: sent ${expectedSize} bytes but the server stored ${created.file.size}. ` +
+        "The photo may not have been transferred correctly."
+    );
+  }
+  return created;
+}
+
+export async function deleteFile(token: string, id: number) {
+  return request<void>(`/api/files/${id}`, { method: "DELETE" }, token);
+}
+
+export function fileContentUrl(id: number) {
+  return `${API_URL}/api/files/${id}/content`;
+}
+
+export function fileThumbnailUrl(id: number) {
+  return `${API_URL}/api/files/${id}/thumbnail`;
 }

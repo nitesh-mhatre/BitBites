@@ -1,6 +1,6 @@
 # BB-006 File Upload API
 
-Status: `Backlog`
+Status: `Done`
 Type: `Feature`
 Priority: `High`
 Owner: `Unassigned`
@@ -12,17 +12,17 @@ Allow authenticated users to upload backup files to the Pi backend.
 
 ## Checklist
 
-- [ ] Define upload request contract.
-- [ ] Add safe storage path generation.
-- [ ] Stream request body to disk.
-- [ ] Record metadata.
-- [ ] Add size limits and error handling.
+- [x] Define upload request contract.
+- [x] Add safe storage path generation.
+- [x] Stream request body to disk.
+- [x] Record metadata.
+- [x] Add size limits and error handling.
 
 ## Acceptance Criteria
 
-- [ ] Authenticated upload stores a file safely.
-- [ ] Unauthenticated upload is rejected.
-- [ ] Stored file cannot escape the data root.
+- [x] Authenticated upload stores a file safely.
+- [x] Unauthenticated upload is rejected.
+- [x] Stored file cannot escape the data root.
 
 ## Bugs / Risks
 
@@ -31,3 +31,4 @@ Allow authenticated users to upload backup files to the Pi backend.
 ## Comments
 
 - 2026-08-13: Backlog task created.
+- 2026-08-13: Implemented with the gallery integration. New `internal/files` package: SQLite metadata in `data/files.db` and bytes under `data/files/{userID}/{id}` (never user-supplied names). Endpoints `POST/GET /api/files`, `GET /api/files/{id}/content`, `DELETE /api/files/{id}`, all bearer-token scoped to the requesting user. Streams to a temp file with a 1 GiB per-file cap and per-user `storageQuotaMB` enforcement. Content endpoint accepts `?token=` on web for `<img>` loading.

@@ -1,13 +1,16 @@
 package auth
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
+
+	_ "modernc.org/sqlite"
 )
 
 var (
@@ -16,21 +19,64 @@ var (
 	ErrAdminRequired      = errors.New("admin privileges required")
 	ErrSetupComplete      = errors.New("admin user already exists")
 	ErrUnauthenticated    = errors.New("authentication required")
+	ErrLastAdmin          = errors.New("cannot delete the last admin user")
+	ErrUserNotFound       = errors.New("user not found")
+	ErrSelfDemote         = errors.New("cannot change your own admin role")
 )
 
 type User struct {
-	ID           int       `json:"id"`
-	Username     string    `json:"username"`
-	PasswordHash string    `json:"password_hash"`
-	IsAdmin      bool      `json:"is_admin"`
-	CreatedAt    time.Time `json:"created_at"`
+	ID             int       `json:"id"`
+	Username       string    `json:"username"`
+	PasswordHash   string    `json:"password_hash"`
+	IsAdmin        bool      `json:"is_admin"`
+	StorageQuotaMB int       `json:"storage_quota_mb"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 type PublicUser struct {
-	ID        int       `json:"id"`
-	Username  string    `json:"username"`
-	IsAdmin   bool      `json:"isAdmin"`
-	CreatedAt time.Time `json:"createdAt"`
+	ID             int       `json:"id"`
+	Username       string    `json:"username"`
+	IsAdmin        bool      `json:"isAdmin"`
+	StorageQuotaMB int       `json:"storageQuotaMB"`
+	CreatedAt      time.Time `json:"createdAt"`
+}
+
+// UserUpdate carries optional fields for editing a user; nil means
+// "leave unchanged".
+type UserUpdate struct {
+	Username       *string
+	Password       *string
+	IsAdmin        *bool
+	StorageQuotaMB *int
+}
+
+// migrations are applied in order; PRAGMA user_version tracks the current
+// schema version so each migration runs exactly once.
+var migrations = []string{
+	// v1: initial users and sessions tables.
+	`CREATE TABLE IF NOT EXISTS users (
+		id            INTEGER PRIMARY KEY AUTOINCREMENT,
+		username      TEXT    NOT NULL UNIQUE COLLATE NOCASE,
+		password_hash TEXT    NOT NULL,
+		is_admin      INTEGER NOT NULL DEFAULT 0,
+		created_at    TEXT    NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS sessions (
+		token      TEXT    PRIMARY KEY,
+		user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		created_at TEXT    NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);`,
+	// v2: per-user storage quota in megabytes (0 = unlimited).
+	`ALTER TABLE users ADD COLUMN storage_quota_mb INTEGER NOT NULL DEFAULT 0;`,
+}
+
+// legacyFileData mirrors the old JSON-backed store format so existing
+// auth.json data can be imported into SQLite once.
+type legacyFileData struct {
+	NextUserID int       `json:"next_user_id"`
+	Users      []User    `json:"users"`
+	Sessions   []session `json:"sessions"`
 }
 
 type session struct {
@@ -39,58 +85,148 @@ type session struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-type fileData struct {
-	NextUserID int       `json:"next_user_id"`
-	Users      []User    `json:"users"`
-	Sessions   []session `json:"sessions"`
+// Store persists users and sessions in a SQLite database.
+type Store struct {
+	db *sql.DB
 }
 
-type FileStore struct {
-	mu   sync.RWMutex
-	path string
-	data fileData
-}
-
-func NewFileStore(path string) (*FileStore, error) {
-	store := &FileStore{path: path, data: fileData{NextUserID: 1}}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+// NewStore opens (creating if needed) the SQLite database at dbPath, applies
+// pending migrations, and imports any legacy auth.json data into a fresh
+// database so existing accounts keep working.
+func NewStore(dbPath, legacyJSONPath string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 		return nil, err
 	}
 
-	content, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return store, store.saveLocked()
-	}
+	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		return nil, err
 	}
-	if len(content) > 0 {
-		if err := json.Unmarshal(content, &store.data); err != nil {
-			return nil, err
-		}
+	// A single connection serializes access, which avoids SQLITE_BUSY
+	// lock errors and is plenty for this app's scale.
+	db.SetMaxOpenConns(1)
+
+	store := &Store{db: db}
+	if err := store.migrate(); err != nil {
+		db.Close()
+		return nil, err
 	}
-	if store.data.NextUserID == 0 {
-		store.data.NextUserID = len(store.data.Users) + 1
+	if err := store.importLegacyJSON(legacyJSONPath); err != nil {
+		db.Close()
+		return nil, err
 	}
 	return store, nil
 }
 
-func (s *FileStore) NeedsAdmin() bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return len(s.data.Users) == 0
+func (s *Store) Close() error {
+	return s.db.Close()
 }
 
-func (s *FileStore) Register(username, password string, actor *User) (PublicUser, error) {
+// migrate applies any schema migrations newer than the current
+// PRAGMA user_version.
+func (s *Store) migrate() error {
+	var version int
+	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return fmt.Errorf("read schema version: %w", err)
+	}
+
+	for i := version; i < len(migrations); i++ {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		for _, stmt := range strings.Split(migrations[i], ";") {
+			stmt = strings.TrimSpace(stmt)
+			if stmt == "" {
+				continue
+			}
+			if _, err := tx.Exec(stmt); err != nil {
+				tx.Rollback()
+				return fmt.Errorf("migration %d: %w", i+1, err)
+			}
+		}
+		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", i+1)); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("migration %d (version bump): %w", i+1, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// importLegacyJSON copies users and sessions from the old JSON store file
+// into a fresh SQLite database. It is a no-op when the file is missing or
+// the database already contains users.
+func (s *Store) importLegacyJSON(path string) error {
+	content, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	var legacy legacyFileData
+	if err := json.Unmarshal(content, &legacy); err != nil {
+		return fmt.Errorf("legacy auth data: %w", err)
+	}
+
+	var count int
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM users").Scan(&count); err != nil {
+		return err
+	}
+	if count > 0 {
+		return nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	for _, u := range legacy.Users {
+		_, err := tx.Exec(
+			"INSERT INTO users (id, username, password_hash, is_admin, created_at) VALUES (?, ?, ?, ?, ?)",
+			u.ID, u.Username, u.PasswordHash, boolToInt(u.IsAdmin), formatTime(u.CreatedAt),
+		)
+		if err != nil {
+			return err
+		}
+	}
+	for _, sess := range legacy.Sessions {
+		_, err := tx.Exec(
+			"INSERT OR IGNORE INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)",
+			sess.Token, sess.UserID, formatTime(sess.CreatedAt),
+		)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) NeedsAdmin() bool {
+	var count int
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM users").Scan(&count); err != nil {
+		return true
+	}
+	return count == 0
+}
+
+func (s *Store) Register(username, password string, actor *User) (PublicUser, error) {
 	username = normalizeUsername(username)
 	if err := validateCredentials(username, password); err != nil {
 		return PublicUser{}, err
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	isFirstUser := len(s.data.Users) == 0
+	var count int
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM users").Scan(&count); err != nil {
+		return PublicUser{}, err
+	}
+	isFirstUser := count == 0
 	if !isFirstUser {
 		if actor == nil {
 			return PublicUser{}, ErrSetupComplete
@@ -100,10 +236,14 @@ func (s *FileStore) Register(username, password string, actor *User) (PublicUser
 		}
 	}
 
-	for _, user := range s.data.Users {
-		if strings.EqualFold(user.Username, username) {
-			return PublicUser{}, ErrUsernameTaken
-		}
+	// Case-insensitive uniqueness check, matching the old EqualFold behavior.
+	var existing string
+	err := s.db.QueryRow("SELECT username FROM users WHERE username = ?", username).Scan(&existing)
+	if err == nil {
+		return PublicUser{}, ErrUsernameTaken
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return PublicUser{}, err
 	}
 
 	passwordHash, err := hashPassword(password)
@@ -112,113 +252,266 @@ func (s *FileStore) Register(username, password string, actor *User) (PublicUser
 	}
 
 	user := User{
-		ID:           s.data.NextUserID,
 		Username:     username,
 		PasswordHash: passwordHash,
 		IsAdmin:      isFirstUser,
 		CreatedAt:    time.Now().UTC(),
 	}
-	s.data.NextUserID++
-	s.data.Users = append(s.data.Users, user)
-
-	if err := s.saveLocked(); err != nil {
+	res, err := s.db.Exec(
+		"INSERT INTO users (username, password_hash, is_admin, created_at) VALUES (?, ?, ?, ?)",
+		user.Username, user.PasswordHash, boolToInt(user.IsAdmin), formatTime(user.CreatedAt),
+	)
+	if err != nil {
 		return PublicUser{}, err
 	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return PublicUser{}, err
+	}
+	user.ID = int(id)
+
 	return publicUser(user), nil
 }
 
-func (s *FileStore) Login(username, password string) (string, PublicUser, error) {
+func (s *Store) Login(username, password string) (string, PublicUser, error) {
 	username = normalizeUsername(username)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	for _, user := range s.data.Users {
-		if strings.EqualFold(user.Username, username) && verifyPassword(user.PasswordHash, password) {
-			token, err := newToken()
-			if err != nil {
-				return "", PublicUser{}, err
-			}
-			s.data.Sessions = append(s.data.Sessions, session{
-				Token:     token,
-				UserID:    user.ID,
-				CreatedAt: time.Now().UTC(),
-			})
-			if err := s.saveLocked(); err != nil {
-				return "", PublicUser{}, err
-			}
-			return token, publicUser(user), nil
-		}
+	user, err := s.userByUsername(username)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", PublicUser{}, ErrInvalidCredentials
+	}
+	if err != nil {
+		return "", PublicUser{}, err
+	}
+	if !verifyPassword(user.PasswordHash, password) {
+		return "", PublicUser{}, ErrInvalidCredentials
 	}
 
-	return "", PublicUser{}, ErrInvalidCredentials
-}
-
-func (s *FileStore) Logout(token string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	filtered := s.data.Sessions[:0]
-	for _, item := range s.data.Sessions {
-		if item.Token != token {
-			filtered = append(filtered, item)
-		}
+	token, err := newToken()
+	if err != nil {
+		return "", PublicUser{}, err
 	}
-	s.data.Sessions = filtered
-	return s.saveLocked()
+	if _, err := s.db.Exec(
+		"INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)",
+		token, user.ID, formatTime(time.Now().UTC()),
+	); err != nil {
+		return "", PublicUser{}, err
+	}
+	return token, publicUser(user), nil
 }
 
-func (s *FileStore) UserByToken(token string) (*User, error) {
+func (s *Store) Logout(token string) error {
+	_, err := s.db.Exec("DELETE FROM sessions WHERE token = ?", token)
+	return err
+}
+
+func (s *Store) UserByToken(token string) (*User, error) {
 	if token == "" {
 		return nil, ErrUnauthenticated
 	}
 
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	var userID int
-	for _, item := range s.data.Sessions {
-		if item.Token == token {
-			userID = item.UserID
-			break
-		}
-	}
-	if userID == 0 {
+	user, err := s.userFromQuery(
+		`SELECT u.id, u.username, u.password_hash, u.is_admin, u.storage_quota_mb, u.created_at
+		 FROM users u JOIN sessions se ON se.user_id = u.id
+		 WHERE se.token = ?`,
+		token,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrUnauthenticated
 	}
-	for _, user := range s.data.Users {
-		if user.ID == userID {
-			copy := user
-			return &copy, nil
-		}
+	if err != nil {
+		return nil, err
 	}
-	return nil, ErrUnauthenticated
+	return &user, nil
 }
 
-func (s *FileStore) saveLocked() error {
-	tempPath := s.path + ".tmp"
-	content, err := json.MarshalIndent(s.data, "", "  ")
+// ListUsers returns every user ordered by id, without password hashes.
+func (s *Store) ListUsers() ([]PublicUser, error) {
+	rows, err := s.db.Query("SELECT id, username, is_admin, storage_quota_mb, created_at FROM users ORDER BY id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var users []PublicUser
+	for rows.Next() {
+		var user PublicUser
+		var isAdmin int
+		var createdAt string
+		if err := rows.Scan(&user.ID, &user.Username, &isAdmin, &user.StorageQuotaMB, &createdAt); err != nil {
+			return nil, err
+		}
+		parsed, err := time.Parse(time.RFC3339Nano, createdAt)
+		if err != nil {
+			return nil, err
+		}
+		user.IsAdmin = isAdmin != 0
+		user.CreatedAt = parsed
+		users = append(users, user)
+	}
+	return users, rows.Err()
+}
+
+// DeleteUser removes a user and their sessions. Deleting a user that does
+// not exist is a no-op, and deleting the last remaining admin is rejected.
+func (s *Store) DeleteUser(id int) error {
+	var isAdmin int
+	err := s.db.QueryRow("SELECT is_admin FROM users WHERE id = ?", id).Scan(&isAdmin)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(tempPath, content, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tempPath, s.path); err != nil {
-		if removeErr := os.Remove(s.path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+	if isAdmin == 1 {
+		var adminCount int
+		if err := s.db.QueryRow("SELECT COUNT(*) FROM users WHERE is_admin = 1").Scan(&adminCount); err != nil {
 			return err
 		}
-		return os.Rename(tempPath, s.path)
+		if adminCount <= 1 {
+			return ErrLastAdmin
+		}
 	}
-	return nil
+	_, err = s.db.Exec("DELETE FROM users WHERE id = ?", id)
+	return err
+}
+
+// UpdateUser applies the provided field changes to the user with the given
+// id. Changing a username enforces case-insensitive uniqueness, setting a
+// password re-hashes it, and demoting the last remaining admin is rejected.
+func (s *Store) UpdateUser(id int, update UserUpdate) (PublicUser, error) {
+	current, err := s.userFromQuery("SELECT id, username, password_hash, is_admin, storage_quota_mb, created_at FROM users WHERE id = ?", id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PublicUser{}, ErrUserNotFound
+	}
+	if err != nil {
+		return PublicUser{}, err
+	}
+
+	if update.Username != nil {
+		newUsername := normalizeUsername(*update.Username)
+		if newUsername == "" {
+			return PublicUser{}, errors.New("username cannot be empty")
+		}
+		if len(newUsername) < 3 {
+			return PublicUser{}, errors.New("username must be at least 3 characters")
+		}
+		if !strings.EqualFold(newUsername, current.Username) {
+			var existing string
+			err := s.db.QueryRow("SELECT username FROM users WHERE username = ? AND id != ?", newUsername, id).Scan(&existing)
+			if err == nil {
+				return PublicUser{}, ErrUsernameTaken
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return PublicUser{}, err
+			}
+			current.Username = newUsername
+		}
+	}
+
+	if update.Password != nil {
+		if len(*update.Password) < 8 {
+			return PublicUser{}, errors.New("password must be at least 8 characters")
+		}
+		hash, err := hashPassword(*update.Password)
+		if err != nil {
+			return PublicUser{}, err
+		}
+		current.PasswordHash = hash
+	}
+
+	if update.IsAdmin != nil {
+		if *update.IsAdmin != current.IsAdmin {
+			if !*update.IsAdmin && current.IsAdmin {
+				// Demoting: never leave the system without an admin.
+				var adminCount int
+				if err := s.db.QueryRow("SELECT COUNT(*) FROM users WHERE is_admin = 1").Scan(&adminCount); err != nil {
+					return PublicUser{}, err
+				}
+				if adminCount <= 1 {
+					return PublicUser{}, ErrLastAdmin
+				}
+			}
+			current.IsAdmin = *update.IsAdmin
+		}
+	}
+
+	if update.StorageQuotaMB != nil {
+		if *update.StorageQuotaMB < 0 {
+			return PublicUser{}, errors.New("storage quota cannot be negative")
+		}
+		current.StorageQuotaMB = *update.StorageQuotaMB
+	}
+
+	_, err = s.db.Exec(
+		"UPDATE users SET username = ?, password_hash = ?, is_admin = ?, storage_quota_mb = ? WHERE id = ?",
+		current.Username, current.PasswordHash, boolToInt(current.IsAdmin), current.StorageQuotaMB, id,
+	)
+	if err != nil {
+		return PublicUser{}, err
+	}
+	return publicUser(current), nil
+}
+
+// ResetUserData wipes a user's backed-up data. File storage does not exist
+// yet (BB-006), so this is a stub that returns the number of files removed
+// (always 0) and otherwise succeeds.
+func (s *Store) ResetUserData(id int) (int, error) {
+	var exists int
+	err := s.db.QueryRow("SELECT COUNT(*) FROM users WHERE id = ?", id).Scan(&exists)
+	if err != nil {
+		return 0, err
+	}
+	if exists == 0 {
+		return 0, ErrUserNotFound
+	}
+	return 0, nil
+}
+
+func (s *Store) userByUsername(username string) (User, error) {
+	return s.userFromQuery(
+		"SELECT id, username, password_hash, is_admin, storage_quota_mb, created_at FROM users WHERE username = ?",
+		username,
+	)
+}
+
+func (s *Store) userFromQuery(query string, args ...any) (User, error) {
+	var user User
+	var isAdmin int
+	var createdAt string
+	err := s.db.QueryRow(query, args...).Scan(
+		&user.ID, &user.Username, &user.PasswordHash, &isAdmin, &user.StorageQuotaMB, &createdAt,
+	)
+	if err != nil {
+		return User{}, err
+	}
+	user.IsAdmin = isAdmin != 0
+	parsed, err := time.Parse(time.RFC3339Nano, createdAt)
+	if err != nil {
+		return User{}, fmt.Errorf("parse created_at: %w", err)
+	}
+	user.CreatedAt = parsed
+	return user, nil
+}
+
+func formatTime(t time.Time) string {
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
 }
 
 func publicUser(user User) PublicUser {
 	return PublicUser{
-		ID:        user.ID,
-		Username:  user.Username,
-		IsAdmin:   user.IsAdmin,
-		CreatedAt: user.CreatedAt,
+		ID:             user.ID,
+		Username:       user.Username,
+		IsAdmin:        user.IsAdmin,
+		StorageQuotaMB: user.StorageQuotaMB,
+		CreatedAt:      user.CreatedAt,
 	}
 }
 
