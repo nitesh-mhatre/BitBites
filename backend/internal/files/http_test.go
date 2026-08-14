@@ -596,6 +596,74 @@ func TestPlaylistRoutes(t *testing.T) {
 	}
 }
 
+func TestPlaylistReorderRoute(t *testing.T) {
+	authStore, _, mux := newTestServer(t)
+	if _, err := authStore.Register("admin", "password123", nil); err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := authStore.Login("admin", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	songs := []int{
+		uploadFile(t, mux, token, "a.mp3", "a").ID,
+		uploadFile(t, mux, token, "b.mp3", "b").ID,
+		uploadFile(t, mux, token, "c.mp3", "c").ID,
+	}
+	rr := doRequest(mux, "POST", "/api/playlists", token, `{"name":"Mix"}`)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", rr.Code)
+	}
+	var created struct {
+		Playlist Playlist `json:"playlist"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range songs {
+		if rr := doRequest(mux, "POST", fmt.Sprintf("/api/playlists/%d/files", created.Playlist.ID), token, fmt.Sprintf(`{"fileId":%d}`, id)); rr.Code != http.StatusOK {
+			t.Fatalf("expected 200 adding track, got %d", rr.Code)
+		}
+	}
+
+	// Reorder to c, b, a and confirm the detail reflects it.
+	reordered := fmt.Sprintf(`{"fileIds":[%d,%d,%d]}`, songs[2], songs[1], songs[0])
+	rr = doRequest(mux, "PUT", fmt.Sprintf("/api/playlists/%d/order", created.Playlist.ID), token, reordered)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 reordering, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var detail struct {
+		Tracks []PlaylistTrack `json:"tracks"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if len(detail.Tracks) != 3 || detail.Tracks[0].Name != "c.mp3" || detail.Tracks[2].Name != "a.mp3" {
+		t.Fatalf("expected c,b,a order, got %+v", detail.Tracks)
+	}
+
+	// Bad payloads are rejected without touching the order.
+	if rr := doRequest(mux, "PUT", fmt.Sprintf("/api/playlists/%d/order", created.Playlist.ID), token, `{"fileIds":[1]}`); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for wrong count, got %d", rr.Code)
+	}
+	if rr := doRequest(mux, "PUT", fmt.Sprintf("/api/playlists/%d/order", created.Playlist.ID), token, `{"fileIds":[1,1,2]}`); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for duplicates, got %d", rr.Code)
+	}
+	rr = doRequest(mux, "GET", fmt.Sprintf("/api/playlists/%d", created.Playlist.ID), token, "")
+	if err := json.Unmarshal(rr.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.Tracks[0].Name != "c.mp3" {
+		t.Fatalf("expected order unchanged after bad reorder, got %+v", detail.Tracks)
+	}
+
+	// Reordering a foreign playlist is 404.
+	if rr := doRequest(mux, "PUT", "/api/playlists/9999/order", token, reordered); rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", rr.Code)
+	}
+}
+
 func TestPlaylistsAreUserScoped(t *testing.T) {
 	authStore, _, mux := newTestServer(t)
 	if _, err := authStore.Register("admin", "password123", nil); err != nil {

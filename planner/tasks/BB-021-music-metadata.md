@@ -30,6 +30,11 @@ and cover art in the player instead of file names and a placeholder icon.
 - [x] Frontend: `BackedUpFile` fields + `fileArtworkUrl`; player card shows
       real cover art (fallback icon), tag title, and "Artist — Album"; track
       lists and pickers use tag titles with artist/album subtitles.
+- [x] Follow-up: genre + duration. Migration v8 adds `files.genre` and
+      `files.duration_seconds`; durations are measured from the container
+      (MP3 frame headers/Xing, FLAC STREAMINFO, WAV chunks) so untagged files
+      get a length too. Track lists show "Artist — Album · 3:42 · Genre" and
+      the up-next queue shows each track's duration.
 - [x] Verified with `go test ./...`, `go vet`, `tsc --noEmit`, an iOS Metro
       bundle export, and a live smoke test (hand-built ID3v2.3 MP3 → upload
       response carries title/artist/album/hasArtwork → artwork endpoint serves
@@ -46,8 +51,9 @@ and cover art in the player instead of file names and a placeholder icon.
 
 ## Bugs / Risks
 
-- Only text tags and cover art are extracted; duration, lyrics, and genre are
-  not surfaced (the tag library supports them, so they are easy follow-ups).
+- Text tags, cover art, genre, and container duration are surfaced; lyrics
+  and per-format extras are not (the tag library supports them). M4A/OGG have
+  no duration yet since their containers are not measured.
 - Boot-time backfill reads every untagged audio file once; acceptable for the
   Pi, matching the existing hash backfill pattern.
 

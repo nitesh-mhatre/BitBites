@@ -37,6 +37,7 @@ import {
   listPlaylists,
   removePlaylistFile,
   renamePlaylist,
+  reorderPlaylist,
   uploadFile
 } from "./api";
 
@@ -75,6 +76,34 @@ function displaySubtitle(file: BackedUpFile) {
     parts.push(file.album);
   }
   return parts.join(" — ");
+}
+
+// formatDuration renders whole seconds as m:ss ("" when unknown).
+function formatDuration(seconds?: number | null) {
+  if (!seconds || seconds <= 0) {
+    return "";
+  }
+  const minutes = Math.floor(seconds / 60);
+  const rest = Math.floor(seconds % 60);
+  return `${minutes}:${String(rest).padStart(2, "0")}`;
+}
+
+// trackMetaLine joins the tags worth showing in a list row: "Artist — Album ·
+// 3:42 · Genre" (only the parts that exist).
+function trackMetaLine(file: BackedUpFile) {
+  const parts: string[] = [];
+  const subtitle = displaySubtitle(file);
+  if (subtitle) {
+    parts.push(subtitle);
+  }
+  const duration = formatDuration(file.durationSeconds);
+  if (duration) {
+    parts.push(duration);
+  }
+  if (file.genre) {
+    parts.push(file.genre);
+  }
+  return parts.join(" · ");
 }
 
 function audioMimeForName(name: string) {
@@ -262,6 +291,7 @@ export function MusicScreen({ user, token }: { user: AuthUser; token: string }) 
   const [playlistName, setPlaylistName] = useState("");
   const [addTracksOpen, setAddTracksOpen] = useState(false);
   const [addToFile, setAddToFile] = useState<BackedUpFile | null>(null);
+  const [reordering, setReordering] = useState(false);
 
   // Play in silent mode / behind other apps when the platform allows it.
   useEffect(() => {
@@ -634,6 +664,39 @@ export function MusicScreen({ user, token }: { user: AuthUser; token: string }) 
     }
   }
 
+  // moveTrack swaps a playlist track up/down in the UI immediately, then
+  // persists the new order to the server (rolling back on failure).
+  async function moveTrack(index: number, direction: -1 | 1) {
+    if (!openPlaylist || openPlaylist.playlist.id === 0 || reordering) {
+      return;
+    }
+    const target = index + direction;
+    const tracks = openPlaylist.tracks;
+    if (target < 0 || target >= tracks.length) {
+      return;
+    }
+    const next = [...tracks];
+    const [moved] = next.splice(index, 1);
+    next.splice(target, 0, moved);
+
+    setOpenPlaylist({ playlist: openPlaylist.playlist, tracks: next });
+    setReordering(true);
+    try {
+      const detail = await reorderPlaylist(
+        token,
+        openPlaylist.playlist.id,
+        next.map((track) => track.id)
+      );
+      setOpenPlaylist(detail);
+      await refresh();
+    } catch (error) {
+      await loadPlaylistDetail(openPlaylist.playlist.id);
+      Alert.alert("Could not reorder", error instanceof Error ? error.message : "Try again.");
+    } finally {
+      setReordering(false);
+    }
+  }
+
   async function addFileToPlaylist(playlist: Playlist) {
     if (!addToFile) {
       return;
@@ -735,11 +798,13 @@ export function MusicScreen({ user, token }: { user: AuthUser; token: string }) 
             onOpen={openPlaylistDetail}
             onOpenAllSongs={openAllSongs}
             onPlayAll={playPlaylist}
+            onMoveTrack={moveTrack}
             onPlayTrack={(tracks, index) => playTrack(tracks, openPlaylist?.playlist.name ?? "", index)}
             onRemoveTrack={removeTrackFromOpenPlaylist}
             onRenamePress={openRenamePlaylist}
             open={openPlaylist}
             playlists={playlists}
+            reordering={reordering}
             refreshControl={
               <RefreshControl onRefresh={handleRefresh} refreshing={refreshing} tintColor={ACCENT} />
             }
@@ -1087,7 +1152,9 @@ function PlayerCard({
               >
                 {displayTitle(item)}
               </Text>
-              <Text style={styles.trackMeta}>{formatBytes(item.size)}</Text>
+              <Text style={styles.trackMeta}>
+                {item.durationSeconds ? formatDuration(item.durationSeconds) : formatBytes(item.size)}
+              </Text>
             </Pressable>
           ))
         )}
@@ -1104,6 +1171,7 @@ function PlaylistsCard({
   onBack,
   onCreatePress,
   onDelete,
+  onMoveTrack,
   onOpen,
   onOpenAllSongs,
   onPlayAll,
@@ -1112,7 +1180,8 @@ function PlaylistsCard({
   onRenamePress,
   open,
   playlists,
-  refreshControl
+  refreshControl,
+  reordering
 }: {
   currentTrackId?: number;
   files: BackedUpFile[];
@@ -1121,6 +1190,7 @@ function PlaylistsCard({
   onBack: () => void;
   onCreatePress: () => void;
   onDelete: (playlist: Playlist) => void;
+  onMoveTrack: (index: number, direction: -1 | 1) => void;
   onOpen: (playlist: Playlist) => void;
   onOpenAllSongs: () => void;
   onPlayAll: (playlist: Playlist, tracks: BackedUpFile[]) => void;
@@ -1130,6 +1200,7 @@ function PlaylistsCard({
   open: PlaylistDetail | null;
   playlists: Playlist[];
   refreshControl: RefreshControlElement;
+  reordering: boolean;
 }) {
   if (open) {
     // The built-in "All songs" view mirrors every audio file automatically,
@@ -1198,7 +1269,7 @@ function PlaylistsCard({
                   {displayTitle(track)}
                 </Text>
                 <Text style={styles.trackMeta}>
-                  {displaySubtitle(track) ? `${displaySubtitle(track)} · ` : ""}
+                  {trackMetaLine(track) ? `${trackMetaLine(track)} · ` : ""}
                   {formatBytes(track.size)}
                 </Text>
               </View>
@@ -1213,12 +1284,38 @@ function PlaylistsCard({
                 />
               </Pressable>
               {!isAllSongs ? (
-                <Pressable
-                  onPress={() => onRemoveTrack(track)}
-                  style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
-                >
-                  <Ionicons color="#dc2626" name="remove-circle-outline" size={24} />
-                </Pressable>
+                <>
+                  <View style={styles.reorderButtons}>
+                    <Pressable
+                      disabled={reordering || index === 0}
+                      onPress={() => onMoveTrack(index, -1)}
+                      style={({ pressed }) => [
+                        styles.iconButton,
+                        (reordering || index === 0) && styles.disabled,
+                        pressed && styles.pressed
+                      ]}
+                    >
+                      <Ionicons color={FAINT} name="chevron-up" size={18} />
+                    </Pressable>
+                    <Pressable
+                      disabled={reordering || index === open.tracks.length - 1}
+                      onPress={() => onMoveTrack(index, 1)}
+                      style={({ pressed }) => [
+                        styles.iconButton,
+                        (reordering || index === open.tracks.length - 1) && styles.disabled,
+                        pressed && styles.pressed
+                      ]}
+                    >
+                      <Ionicons color={FAINT} name="chevron-down" size={18} />
+                    </Pressable>
+                  </View>
+                  <Pressable
+                    onPress={() => onRemoveTrack(track)}
+                    style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
+                  >
+                    <Ionicons color="#dc2626" name="remove-circle-outline" size={24} />
+                  </Pressable>
+                </>
               ) : null}
             </View>
           ))
@@ -1374,7 +1471,7 @@ function FilesCard({
               {displayTitle(file)}
             </Text>
             <Text style={styles.trackMeta}>
-              {displaySubtitle(file) ? `${displaySubtitle(file)} · ` : ""}
+              {trackMetaLine(file) ? `${trackMetaLine(file)} · ` : ""}
               {formatBytes(file.size)}
               {formatDate(file.createdAt) ? ` · ${formatDate(file.createdAt)}` : ""}
             </Text>
@@ -1712,6 +1809,10 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderBottomWidth: 1,
     borderBottomColor: BORDER
+  },
+  reorderButtons: {
+    flexDirection: "row",
+    alignItems: "center"
   },
   pickerName: {
     fontSize: 15,

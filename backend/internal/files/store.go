@@ -61,23 +61,26 @@ type Drive struct {
 // re-verified on demand so clients can confirm the file arrived intact.
 // DriveID is the drive holding the canonical copy (in mirror mode every
 // online drive holds a copy). FolderID is the user folder holding the file
-// (nil = the user's root). Title/Artist/Album are the embedded audio tags
-// (nil = none found); HasArtwork reports whether embedded cover art was
-// extracted and is served by the artwork endpoint.
+// (nil = the user's root). Title/Artist/Album/Genre are the embedded audio
+// tags (nil = none found); DurationSeconds is the parsed track length (nil
+// when it could not be determined); HasArtwork reports whether embedded cover
+// art was extracted and is served by the artwork endpoint.
 type File struct {
-	ID          int       `json:"id"`
-	UserID      int       `json:"userId"`
-	Name        string    `json:"name"`
-	ContentType string    `json:"contentType"`
-	Size        int64     `json:"size"`
-	SHA256      string    `json:"sha256"`
-	DriveID     int       `json:"driveId"`
-	FolderID    *int      `json:"folderId"`
-	CreatedAt   time.Time `json:"createdAt"`
-	Title       *string   `json:"title"`
-	Artist      *string   `json:"artist"`
-	Album       *string   `json:"album"`
-	HasArtwork  bool      `json:"hasArtwork"`
+	ID              int       `json:"id"`
+	UserID          int       `json:"userId"`
+	Name            string    `json:"name"`
+	ContentType     string    `json:"contentType"`
+	Size            int64     `json:"size"`
+	SHA256          string    `json:"sha256"`
+	DriveID         int       `json:"driveId"`
+	FolderID        *int      `json:"folderId"`
+	CreatedAt       time.Time `json:"createdAt"`
+	Title           *string   `json:"title"`
+	Artist          *string   `json:"artist"`
+	Album           *string   `json:"album"`
+	Genre           *string   `json:"genre"`
+	DurationSeconds *int      `json:"durationSeconds"`
+	HasArtwork      bool      `json:"hasArtwork"`
 }
 
 // Folder is a user-created container for organizing uploaded documents.
@@ -177,6 +180,10 @@ var migrations = []string{
 	ALTER TABLE files ADD COLUMN artist TEXT;
 	ALTER TABLE files ADD COLUMN album TEXT;
 	ALTER TABLE files ADD COLUMN has_artwork INTEGER NOT NULL DEFAULT 0;`,
+	// v8: genre from the audio tags and the parsed track duration in whole
+	// seconds (NULL when the container could not be measured, e.g. M4A).
+	`ALTER TABLE files ADD COLUMN genre TEXT;
+	ALTER TABLE files ADD COLUMN duration_seconds INTEGER;`,
 }
 
 // Store persists uploaded file metadata in SQLite and their bytes under the
@@ -565,7 +572,7 @@ func (s *Store) Create(userID int, name, contentType string, quotaMB int, src io
 // ListByUser returns the user's files, newest first.
 func (s *Store) ListByUser(userID int) ([]File, error) {
 	rows, err := s.db.Query(
-		"SELECT id, user_id, name, content_type, size, sha256, drive_id, folder_id, created_at, title, artist, album, has_artwork FROM files WHERE user_id = ? ORDER BY id DESC",
+		"SELECT id, user_id, name, content_type, size, sha256, drive_id, folder_id, created_at, title, artist, album, has_artwork, genre, duration_seconds FROM files WHERE user_id = ? ORDER BY id DESC",
 		userID,
 	)
 	if err != nil {
@@ -587,7 +594,7 @@ func (s *Store) ListByUser(userID int) ([]File, error) {
 // Get returns metadata for one of the user's files.
 func (s *Store) Get(userID, id int) (File, error) {
 	return s.fileFromQuery(
-		"SELECT id, user_id, name, content_type, size, sha256, drive_id, folder_id, created_at, title, artist, album, has_artwork FROM files WHERE id = ? AND user_id = ?",
+		"SELECT id, user_id, name, content_type, size, sha256, drive_id, folder_id, created_at, title, artist, album, has_artwork, genre, duration_seconds FROM files WHERE id = ? AND user_id = ?",
 		id, userID,
 	)
 }
@@ -959,7 +966,7 @@ func (s *Store) PlaylistTracks(userID, playlistID int) ([]PlaylistTrack, error) 
 		return nil, err
 	}
 	rows, err := s.db.Query(
-		`SELECT f.id, f.user_id, f.name, f.content_type, f.size, f.sha256, f.drive_id, f.folder_id, f.created_at, f.title, f.artist, f.album, f.has_artwork, pf.position
+		`SELECT f.id, f.user_id, f.name, f.content_type, f.size, f.sha256, f.drive_id, f.folder_id, f.created_at, f.title, f.artist, f.album, f.has_artwork, f.genre, f.duration_seconds, pf.position
 		 FROM playlist_files pf JOIN files f ON f.id = pf.file_id
 		 WHERE pf.playlist_id = ? AND f.user_id = ?
 		 ORDER BY pf.position`,
@@ -1048,18 +1055,82 @@ func (s *Store) AddPlaylistFile(userID, playlistID, fileID int) error {
 	return err
 }
 
-// RemovePlaylistFile removes a file from a playlist. Returns ErrNotFound when
-// the playlist does not belong to the user; removing a track that is not in
-// the playlist is a no-op.
+// RemovePlaylistFile removes a file from a playlist and renumbers the rest so
+// positions stay contiguous. Returns ErrNotFound when the playlist does not
+// belong to the user; removing a track that is not in the playlist is a no-op.
 func (s *Store) RemovePlaylistFile(userID, playlistID, fileID int) error {
 	if _, err := s.GetPlaylist(userID, playlistID); err != nil {
 		return err
 	}
-	_, err := s.db.Exec(
+	if _, err := s.db.Exec(
 		"DELETE FROM playlist_files WHERE playlist_id = ? AND file_id = ?",
 		playlistID, fileID,
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	return s.renumberPlaylist(userID, playlistID)
+}
+
+// ReorderPlaylist sets the exact track order of a playlist. The provided file
+// ids must be the same set as the playlist's current tracks (same count, no
+// duplicates), which makes the endpoint idempotent and safe for a drag-and-
+// drop UI to call after every move.
+func (s *Store) ReorderPlaylist(userID, playlistID int, fileIDs []int) error {
+	if _, err := s.GetPlaylist(userID, playlistID); err != nil {
+		return err
+	}
+	current, err := s.PlaylistTracks(userID, playlistID)
+	if err != nil {
+		return err
+	}
+	if len(current) != len(fileIDs) {
+		return errors.New("track list does not match the current playlist")
+	}
+	seen := make(map[int]bool, len(fileIDs))
+	for _, id := range fileIDs {
+		if seen[id] {
+			return errors.New("track list contains duplicates")
+		}
+		seen[id] = true
+	}
+	for _, track := range current {
+		if !seen[track.ID] {
+			return errors.New("track list does not match the current playlist")
+		}
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for i, id := range fileIDs {
+		if _, err := tx.Exec(
+			"UPDATE playlist_files SET position = ? WHERE playlist_id = ? AND file_id = ?",
+			i+1, playlistID, id,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// renumberPlaylist rewrites positions 1..n in playlist order so removals do
+// not leave gaps.
+func (s *Store) renumberPlaylist(userID, playlistID int) error {
+	tracks, err := s.PlaylistTracks(userID, playlistID)
+	if err != nil {
+		return err
+	}
+	for i, track := range tracks {
+		if _, err := s.db.Exec(
+			"UPDATE playlist_files SET position = ? WHERE playlist_id = ? AND file_id = ?",
+			i+1, playlistID, track.ID,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) folderFromQuery(query string, args ...any) (Folder, error) {
@@ -1265,6 +1336,7 @@ func scanFile(row rowScanner) (File, error) {
 	err := row.Scan(
 		&f.ID, &f.UserID, &f.Name, &f.ContentType, &f.Size, &f.SHA256, &f.DriveID,
 		&folderID, &createdAt, &f.Title, &f.Artist, &f.Album, &hasArtwork,
+		&f.Genre, &f.DurationSeconds,
 	)
 	if err != nil {
 		return File{}, err
@@ -1300,7 +1372,7 @@ func scanPlaylistTrack(row playlistRowScanner) (PlaylistTrack, error) {
 	err := row.Scan(
 		&track.ID, &track.UserID, &track.Name, &track.ContentType, &track.Size, &track.SHA256,
 		&track.DriveID, &folderID, &createdAt, &track.Title, &track.Artist, &track.Album,
-		&hasArtwork, &track.Position,
+		&hasArtwork, &track.Genre, &track.DurationSeconds, &track.Position,
 	)
 	if err != nil {
 		return PlaylistTrack{}, err

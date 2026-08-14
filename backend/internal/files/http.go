@@ -608,6 +608,37 @@ func RegisterRoutes(mux *http.ServeMux, store *Store, authStore *auth.Store) {
 		writePlaylistDetail(w, store, user.ID, id)
 	})
 
+	mux.HandleFunc("PUT /api/playlists/{id}/order", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		id, ok := parseFileID(w, r)
+		if !ok {
+			return
+		}
+
+		var req struct {
+			FileIDs []int `json:"fileIds"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			auth.WriteError(w, http.StatusBadRequest, "invalid JSON request body")
+			return
+		}
+
+		if err := store.ReorderPlaylist(user.ID, id, req.FileIDs); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				auth.WriteError(w, http.StatusNotFound, "playlist not found")
+				return
+			}
+			auth.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writePlaylistDetail(w, store, user.ID, id)
+	})
+
 	mux.HandleFunc("DELETE /api/playlists/{id}/files/{fileId}", func(w http.ResponseWriter, r *http.Request) {
 		user, err := auth.UserFromRequest(r, authStore)
 		if err != nil {

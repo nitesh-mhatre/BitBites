@@ -10,9 +10,9 @@ import (
 )
 
 // taggedMP3 builds a minimal MP3 file with an ID3v2.3 tag carrying the given
-// title/artist/album and (optionally) a PNG cover picture. Enough for the tag
-// parser to find real metadata without shipping a fixture file.
-func taggedMP3(title, artist, album string, artwork []byte) []byte {
+// title/artist/album/genre and (optionally) a PNG cover picture. Enough for
+// the tag parser to find real metadata without shipping a fixture file.
+func taggedMP3(title, artist, album, genre string, artwork []byte) []byte {
 	var frames []byte
 
 	textFrame := func(id, value string) {
@@ -21,6 +21,9 @@ func taggedMP3(title, artist, album string, artwork []byte) []byte {
 	textFrame("TIT2", title)
 	textFrame("TPE1", artist)
 	textFrame("TALB", album)
+	if genre != "" {
+		textFrame("TCON", genre)
+	}
 
 	if artwork != nil {
 		apic := []byte{0} // ISO-8859-1 encoding
@@ -61,7 +64,7 @@ func TestAudioMetadataExtractionOnUpload(t *testing.T) {
 	store := newTestStore(t)
 
 	png := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3}
-	f, err := store.Create(1, "track.mp3", "audio/mpeg", 0, bytes.NewReader(taggedMP3("Midnight Drive", "The Drivers", "Night Roads", png)))
+	f, err := store.Create(1, "track.mp3", "audio/mpeg", 0, bytes.NewReader(taggedMP3("Midnight Drive", "The Drivers", "Night Roads", "Synthwave", png)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,6 +76,9 @@ func TestAudioMetadataExtractionOnUpload(t *testing.T) {
 	}
 	if f.Album == nil || *f.Album != "Night Roads" {
 		t.Fatalf("expected album extracted, got %v", f.Album)
+	}
+	if f.Genre == nil || *f.Genre != "Synthwave" {
+		t.Fatalf("expected genre extracted, got %v", f.Genre)
 	}
 	if !f.HasArtwork {
 		t.Fatal("expected artwork flag set")
@@ -86,11 +92,11 @@ func TestAudioMetadataExtractionOnUpload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if g.Title != nil || g.Artist != nil || g.Album != nil || g.HasArtwork {
+	if g.Title != nil || g.Artist != nil || g.Album != nil || g.Genre != nil || g.HasArtwork || g.DurationSeconds != nil {
 		t.Fatalf("expected no metadata for non-audio file: %+v", g)
 	}
 
-	// Untagged audio keeps NULL metadata.
+	// Untagged audio keeps NULL tags (duration comes from the container).
 	h, err := store.Create(1, "raw.wav", "audio/wav", 0, strings.NewReader("no tags here"))
 	if err != nil {
 		t.Fatal(err)
@@ -104,14 +110,14 @@ func TestBackfillAudioMetadata(t *testing.T) {
 	store := newTestStore(t)
 
 	png := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 9}
-	f, err := store.Create(1, "old.mp3", "audio/mpeg", 0, bytes.NewReader(taggedMP3("Old Song", "Old Artist", "Old Album", png)))
+	f, err := store.Create(1, "old.mp3", "audio/mpeg", 0, bytes.NewReader(taggedMP3("Old Song", "Old Artist", "Old Album", "Rock", png)))
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// Simulate a pre-v7 record: erase the tags and the artwork cache, then let
 	// the boot-time backfill restore them.
-	if _, err := store.db.Exec("UPDATE files SET title = NULL, artist = NULL, album = NULL, has_artwork = 0 WHERE id = ?", f.ID); err != nil {
+	if _, err := store.db.Exec("UPDATE files SET title = NULL, artist = NULL, album = NULL, genre = NULL, duration_seconds = NULL, has_artwork = 0 WHERE id = ?", f.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(store.ArtworkPath(1, f.ID)); err != nil {
@@ -145,7 +151,7 @@ func TestArtworkEndpoint(t *testing.T) {
 	}
 
 	png := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 7, 7, 7}
-	created := uploadFileWithType(t, mux, token, "cover.mp3", "audio/mpeg", string(taggedMP3("Cover Song", "Band", "Album", png)))
+	created := uploadFileWithType(t, mux, token, "cover.mp3", "audio/mpeg", string(taggedMP3("Cover Song", "Band", "Album", "Jazz", png)))
 
 	// The upload response carries the extracted tags.
 	if created.Title == nil || *created.Title != "Cover Song" || !created.HasArtwork {

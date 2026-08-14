@@ -39,6 +39,11 @@ seeking), and playlists live on the server so they survive across devices.
 - [x] Verified with `go test ./...`, `go vet`, `tsc --noEmit`, an iOS Metro
       bundle export, and a live smoke test (upload → playlist → add track →
       detail → 206 range request on content).
+- [x] Follow-up: built-in virtual "All songs" playlist that always contains
+      every audio file on the server (auto-updates, no storage).
+- [x] Follow-up: playlist reordering via `PUT /api/playlists/{id}/order`
+      (validated track set, renumbers on remove) with up/down chevrons in the
+      playlist detail that persist optimistically and roll back on failure.
 
 ## Acceptance Criteria
 
@@ -57,8 +62,11 @@ seeking), and playlists live on the server so they survive across devices.
   foregrounded. Android plays in the background while the app process lives.
 - Songs stream from the server, so very large files buffer briefly before
   playback; seeking is supported via HTTP range requests.
-- No embedded audio metadata (artist/album/artwork) is read yet — titles come
-  from file names and artwork is a placeholder icon.
+- Reordering uses up/down chevrons rather than drag-and-drop for reliability
+  across platforms; the server accepts the full track list so a drag UI can
+  be added later without backend changes.
+- Embedded audio metadata (artist/album/artwork/genre/duration) is handled by
+  BB-021; untagged files fall back to file names and the placeholder icon.
 
 ## Comments
 

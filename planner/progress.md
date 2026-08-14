@@ -18,6 +18,16 @@ Status: `In Progress`
 - Planner cleanup: board Review column emptied (all tasks Done); Milestone 1's
   "run frontend locally" item verified by booting the Expo dev server and
   serving a dev iOS bundle; Milestones 3/4/5 marked Done.
+- Follow-up: duration & genre. Migration v8 adds `files.genre` and
+  `files.duration_seconds`; durations are measured from the container (MP3
+  frame headers with Xing frame counts or bitrate estimates, FLAC STREAMINFO,
+  WAV chunks) so even untagged files get a length, and genre comes from tags.
+  Track lists show "Artist — Album · 3:42 · Genre" and the up-next queue shows
+  each track's duration.
+- Follow-up: playlist reordering. New `PUT /api/playlists/{id}/order` sets the
+  exact track order (validated set, no duplicates) and removals renumber so
+  positions never gap. The playlist detail gained up/down chevrons that
+  reorder optimistically and roll back on failure.
 - Implemented BB-020: music player, playlists & file manager.
 - Follow-up: background playback is now configured for dev/production builds
   (iOS `UIBackgroundModes: ["audio"]` in `app.json`; `shouldPlayInBackground`

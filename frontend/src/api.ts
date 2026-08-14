@@ -33,6 +33,8 @@ export type BackedUpFile = {
   title?: string | null;
   artist?: string | null;
   album?: string | null;
+  genre?: string | null;
+  durationSeconds?: number | null;
   hasArtwork?: boolean;
 };
 
@@ -346,6 +348,17 @@ export async function addPlaylistFile(token: string, playlistId: number, fileId:
 
 export async function removePlaylistFile(token: string, playlistId: number, fileId: number) {
   return request<PlaylistDetail>(`/api/playlists/${playlistId}/files/${fileId}`, { method: "DELETE" }, token);
+}
+
+export async function reorderPlaylist(token: string, playlistId: number, fileIds: number[]) {
+  return request<PlaylistDetail>(
+    `/api/playlists/${playlistId}/order`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ fileIds })
+    },
+    token
+  );
 }
 
 export async function getDrives(token: string) {

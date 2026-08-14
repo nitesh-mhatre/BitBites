@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -473,6 +474,69 @@ func TestPlaylistTracks(t *testing.T) {
 	}
 	if len(tracks) != 1 || tracks[0].Name != "song-b.mp3" {
 		t.Fatalf("expected deleted file gone from playlist, got %+v", tracks)
+	}
+}
+
+func TestReorderPlaylist(t *testing.T) {
+	store := newTestStore(t)
+
+	ids := make([]int, 3)
+	for i := range ids {
+		f, err := store.Create(1, fmt.Sprintf("song-%d.mp3", i), "audio/mpeg", 0, strings.NewReader("bytes"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[i] = f.ID
+	}
+	p, err := store.CreatePlaylist(1, "Mix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids {
+		if err := store.AddPlaylistFile(1, p.ID, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Reverse the order and confirm tracks follow.
+	reversed := []int{ids[2], ids[1], ids[0]}
+	if err := store.ReorderPlaylist(1, p.ID, reversed); err != nil {
+		t.Fatal(err)
+	}
+	tracks, err := store.PlaylistTracks(1, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range reversed {
+		if tracks[i].ID != want || tracks[i].Position != i+1 {
+			t.Fatalf("track %d: got id %d position %d, want id %d position %d", i, tracks[i].ID, tracks[i].Position, want, i+1)
+		}
+	}
+
+	// A mismatched set, duplicates, or a wrong count are rejected.
+	if err := store.ReorderPlaylist(1, p.ID, []int{ids[2], ids[0]}); err == nil {
+		t.Fatal("expected error for wrong count")
+	}
+	if err := store.ReorderPlaylist(1, p.ID, []int{ids[2], ids[1], ids[1]}); err == nil {
+		t.Fatal("expected error for duplicates")
+	}
+	if err := store.ReorderPlaylist(1, p.ID, []int{ids[2], ids[1], 9999}); err == nil {
+		t.Fatal("expected error for unknown track")
+	}
+	if err := store.ReorderPlaylist(2, p.ID, reversed); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for foreign playlist, got %v", err)
+	}
+
+	// Removing a track renumbers the rest (no gaps).
+	if err := store.RemovePlaylistFile(1, p.ID, ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	tracks, err = store.PlaylistTracks(1, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tracks) != 2 || tracks[0].Position != 1 || tracks[1].Position != 2 {
+		t.Fatalf("expected renumbered tracks, got %+v", tracks)
 	}
 }
 

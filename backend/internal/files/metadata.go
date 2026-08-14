@@ -12,9 +12,9 @@ import (
 
 // audioMetadata is the subset of embedded audio tags the store persists.
 type audioMetadata struct {
-	title, artist, album string
-	picture              []byte
-	hasArtwork           bool
+	title, artist, album, genre string
+	picture                     []byte
+	hasArtwork                  bool
 }
 
 // extractMetadata reads a seekable audio file's embedded tags (ID3v1/v2,
@@ -30,6 +30,7 @@ func extractMetadata(r io.ReadSeeker) (audioMetadata, bool) {
 		title:  strings.TrimSpace(m.Title()),
 		artist: strings.TrimSpace(m.Artist()),
 		album:  strings.TrimSpace(m.Album()),
+		genre:  strings.TrimSpace(m.Genre()),
 	}
 	if pic := m.Picture(); pic != nil && len(pic.Data) > 0 {
 		meta.picture = pic.Data
@@ -59,9 +60,11 @@ func (s *Store) saveArtwork(userID, id int, data []byte) error {
 	return err
 }
 
-// storeMetadata extracts embedded audio tags from a stored file and persists
-// them. Non-audio files and files without parseable tags are left untouched,
-// and extraction problems are never fatal (the file stays, just untagged).
+// storeMetadata extracts embedded audio tags and the track duration from a
+// stored file and persists them. Non-audio files are left untouched, and
+// extraction problems are never fatal (the file stays, just untagged).
+// Duration is measured even for untagged files, so MP3/FLAC/WAV uploads get
+// a length without needing any tags.
 func (s *Store) storeMetadata(userID, id int) error {
 	f, err := s.Get(userID, id)
 	if err != nil {
@@ -76,14 +79,16 @@ func (s *Store) storeMetadata(userID, id int) error {
 	}
 	defer handle.Close()
 
-	meta, ok := extractMetadata(handle)
-	if !ok {
+	meta, hasTags := extractMetadata(handle)
+	duration, hasDuration := estimateDuration(handle, f.ContentType)
+	if !hasTags && !hasDuration {
 		return nil
 	}
 
 	if _, err := s.db.Exec(
-		"UPDATE files SET title = ?, artist = ?, album = ? WHERE id = ? AND user_id = ?",
+		"UPDATE files SET title = ?, artist = ?, album = ?, genre = ?, duration_seconds = ? WHERE id = ? AND user_id = ?",
 		nullableString(meta.title), nullableString(meta.artist), nullableString(meta.album),
+		nullableString(meta.genre), nullableInt(duration, hasDuration),
 		id, userID,
 	); err != nil {
 		return err
@@ -94,12 +99,12 @@ func (s *Store) storeMetadata(userID, id int) error {
 	return nil
 }
 
-// backfillAudioMetadata extracts embedded tags for audio files uploaded
-// before migration v7 (identified by a NULL title), so legacy music gets the
-// same treatment as new uploads on the next boot.
+// backfillAudioMetadata extracts embedded tags and durations for audio files
+// uploaded before migration v8 (identified by a NULL duration), so legacy
+// music gets the same treatment as new uploads on the next boot.
 func (s *Store) backfillAudioMetadata() error {
 	rows, err := s.db.Query(
-		"SELECT id, user_id FROM files WHERE content_type LIKE 'audio/%' AND title IS NULL",
+		"SELECT id, user_id FROM files WHERE content_type LIKE 'audio/%' AND duration_seconds IS NULL",
 	)
 	if err != nil {
 		return err
@@ -130,6 +135,15 @@ func (s *Store) backfillAudioMetadata() error {
 // as JSON null instead of empty strings.
 func nullableString(value string) *string {
 	if value == "" {
+		return nil
+	}
+	return &value
+}
+
+// nullableInt converts a measured value to a pointer, or nil when it was not
+// determined.
+func nullableInt(value int, ok bool) *int {
+	if !ok {
 		return nil
 	}
 	return &value
