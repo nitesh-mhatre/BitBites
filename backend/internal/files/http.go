@@ -2,12 +2,15 @@ package files
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"image"
 	"image/jpeg"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
+	"time"
 
 	"bitbites/backend/internal/auth"
 
@@ -136,6 +139,30 @@ func RegisterRoutes(mux *http.ServeMux, store *Store, authStore *auth.Store) {
 			return
 		}
 
+		status, err := store.ThumbnailStatus(user.ID, id)
+		if errors.Is(err, ErrNotFound) {
+			auth.WriteError(w, http.StatusNotFound, "file not found")
+			return
+		}
+		if err != nil {
+			auth.WriteError(w, http.StatusInternalServerError, "could not load file")
+			return
+		}
+
+		// Serve the worker-cached thumbnail when it exists, falling back to
+		// on-demand generation so the gallery works even before the worker
+		// has caught up (or for files the worker could not decode).
+		if status == ThumbReady {
+			cached, err := os.Open(store.ThumbnailPath(user.ID, id))
+			if err == nil {
+				defer cached.Close()
+				w.Header().Set("Content-Type", "image/jpeg")
+				w.Header().Set("Cache-Control", "private, max-age=86400")
+				http.ServeContent(w, r, "", time.Time{}, cached)
+				return
+			}
+		}
+
 		handle, f, err := store.Open(user.ID, id)
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
@@ -188,6 +215,60 @@ func RegisterRoutes(mux *http.ServeMux, store *Store, authStore *auth.Store) {
 			return
 		}
 		auth.WriteJSON(w, http.StatusOK, map[string]any{"file": f, "verified": verified})
+	})
+
+	mux.HandleFunc("GET /api/drives", func(w http.ResponseWriter, r *http.Request) {
+		if _, err := auth.UserFromRequest(r, authStore); err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		mode, err := store.DriveMode()
+		if err != nil {
+			auth.WriteError(w, http.StatusInternalServerError, "could not read drive mode")
+			return
+		}
+		drives, err := store.Drives()
+		if err != nil {
+			auth.WriteError(w, http.StatusInternalServerError, "could not list drives")
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"mode": mode, "drives": drives})
+	})
+
+	mux.HandleFunc("PUT /api/drives/mode", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+		if !user.IsAdmin {
+			auth.WriteError(w, http.StatusForbidden, "admin privileges required")
+			return
+		}
+
+		var req struct {
+			Mode string `json:"mode"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			auth.WriteError(w, http.StatusBadRequest, "invalid JSON request body")
+			return
+		}
+		if err := store.SetDriveMode(req.Mode); err != nil {
+			auth.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		mode, err := store.DriveMode()
+		if err != nil {
+			auth.WriteError(w, http.StatusInternalServerError, "could not read drive mode")
+			return
+		}
+		drives, err := store.Drives()
+		if err != nil {
+			auth.WriteError(w, http.StatusInternalServerError, "could not list drives")
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"mode": mode, "drives": drives})
 	})
 
 	mux.HandleFunc("DELETE /api/files/{id}", func(w http.ResponseWriter, r *http.Request) {

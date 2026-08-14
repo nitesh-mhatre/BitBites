@@ -13,12 +13,13 @@ const DefaultPollInterval = 2 * time.Second
 
 // Worker claims queued backup jobs and works through their items one by one.
 // Processing is a placeholder: with a nil ProcessItem it simply marks each
-// item completed. The real backup logic (copying a file from its source) can
-// be plugged in via ProcessItem without changing the queue plumbing.
+// item completed. The real backup logic (copying a file from its source, or
+// verifying an already-uploaded file against its stored SHA-256 digest) can be
+// plugged in via ProcessItem without changing the queue plumbing.
 type Worker struct {
 	store       *Store
 	poll        time.Duration
-	processItem func(item Item) error
+	processItem func(userID int, item Item) error
 	stop        chan struct{}
 	done        chan struct{}
 }
@@ -26,9 +27,9 @@ type Worker struct {
 // NewWorker returns a worker that polls the store every poll (0 means
 // DefaultPollInterval). A nil processItem marks items completed without doing
 // real work; the hook exists so the real backup logic can be injected later.
-func NewWorker(store *Store, processItem func(item Item) error) *Worker {
+func NewWorker(store *Store, processItem func(userID int, item Item) error) *Worker {
 	if processItem == nil {
-		processItem = func(item Item) error { return nil }
+		processItem = func(userID int, item Item) error { return nil }
 	}
 	return &Worker{
 		store:       store,
@@ -68,7 +69,7 @@ func (w *Worker) loop() {
 // processQueued works through queued jobs one at a time.
 func (w *Worker) processQueued() {
 	for {
-		jobID, err := w.store.claimNextJob()
+		jobID, userID, err := w.store.claimNextJob()
 		if err != nil {
 			log.Printf("backup worker: claim job: %v", err)
 			return
@@ -76,13 +77,13 @@ func (w *Worker) processQueued() {
 		if jobID == 0 {
 			return // nothing queued
 		}
-		w.runJob(jobID)
+		w.runJob(jobID, userID)
 	}
 }
 
 // runJob processes every pending item of a claimed job, recording per-item
 // failures, then finalizes the job.
-func (w *Worker) runJob(jobID int) {
+func (w *Worker) runJob(jobID, userID int) {
 	items, err := w.store.listItems(jobID)
 	if err != nil {
 		log.Printf("backup worker: list items for job %d: %v", jobID, err)
@@ -107,7 +108,7 @@ func (w *Worker) runJob(jobID int) {
 		}
 
 		item.Status = ItemProcessing
-		if err := w.processItem(item); err != nil {
+		if err := w.processItem(userID, item); err != nil {
 			if err := w.store.failItem(jobID, item.ID, err.Error()); err != nil {
 				log.Printf("backup worker: record failure for item %d: %v", item.ID, err)
 			}

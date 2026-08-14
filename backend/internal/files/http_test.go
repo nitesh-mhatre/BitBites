@@ -285,6 +285,62 @@ func TestHashEndpointVerifiesUpload(t *testing.T) {
 	}
 }
 
+func TestDrivesEndpoints(t *testing.T) {
+	authStore, _, mux := newTestServer(t)
+	if _, err := authStore.Register("admin", "password123", nil); err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := authStore.Login("admin", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rr := doRequest(mux, "GET", "/api/drives", token, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var listed struct {
+		Mode   string `json:"mode"`
+		Drives []struct {
+			ID     int    `json:"id"`
+			Path   string `json:"path"`
+			Online bool   `json:"online"`
+		} `json:"drives"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if listed.Mode != DriveModeMirror {
+		t.Fatalf("expected mirror mode by default, got %q", listed.Mode)
+	}
+	if len(listed.Drives) != 1 || !listed.Drives[0].Online {
+		t.Fatalf("expected one online primary drive, got %+v", listed.Drives)
+	}
+
+	// Admin can switch modes; the change is reflected in the response.
+	rr = doRequest(mux, "PUT", "/api/drives/mode", token, `{"mode":"independent"}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var updated struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.Mode != DriveModeIndependent {
+		t.Fatalf("expected independent mode, got %q", updated.Mode)
+	}
+
+	// Invalid modes and non-admin callers are rejected.
+	if rr := doRequest(mux, "PUT", "/api/drives/mode", token, `{"mode":"bogus"}`); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid mode, got %d", rr.Code)
+	}
+	if rr := doRequest(mux, "PUT", "/api/drives/mode", "", `{"mode":"mirror"}`); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", rr.Code)
+	}
+}
+
 func TestUploadRejectsMissingFileField(t *testing.T) {
 	authStore, _, mux := newTestServer(t)
 	if _, err := authStore.Register("admin", "password123", nil); err != nil {

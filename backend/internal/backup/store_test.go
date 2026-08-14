@@ -104,15 +104,15 @@ func TestClaimAndTransitions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	jobID, err := store.claimNextJob()
+	jobID, userID, err := store.claimNextJob()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if jobID != job.Job.ID {
-		t.Fatalf("expected claim of job %d, got %d", job.Job.ID, jobID)
+	if jobID != job.Job.ID || userID != 1 {
+		t.Fatalf("expected claim of job %d for user 1, got job=%d user=%d", job.Job.ID, jobID, userID)
 	}
 	// A second claim must find nothing queued.
-	if again, err := store.claimNextJob(); err != nil || again != 0 {
+	if again, _, err := store.claimNextJob(); err != nil || again != 0 {
 		t.Fatalf("expected no second claim, got %d err=%v", again, err)
 	}
 
@@ -150,7 +150,7 @@ func TestFailedItemsRetainErrorMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	jobID, err := store.claimNextJob()
+	jobID, _, err := store.claimNextJob()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +186,7 @@ func TestResetInterruptedResumesJobs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.claimNextJob(); err != nil {
+	if _, _, err := store.claimNextJob(); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.markItemProcessing(job.Job.ID, job.Items[0].ID); err != nil {
@@ -199,7 +199,7 @@ func TestResetInterruptedResumesJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	jobID, err := store.claimNextJob()
+	jobID, _, err := store.claimNextJob()
 	if err != nil {
 		t.Fatal(err)
 	}

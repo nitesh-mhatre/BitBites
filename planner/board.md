@@ -17,7 +17,6 @@
 - [BB-005 Admin User Management](tasks/BB-005-admin-user-management.md)
 - [BB-007 Backup Job Queue](tasks/BB-007-backup-job-queue.md)
 - [BB-009 Admin User Editing & Storage Quota](tasks/BB-009-admin-user-editing.md)
-- [BB-010 SHA-256 Upload Verification](tasks/BB-010-sha256-verification.md)
 
 ## Backlog
 
@@ -31,3 +30,11 @@
 
 - [BB-006 File Upload API](tasks/BB-006-file-upload-api.md)
 - [BB-008 Gallery Shell](tasks/BB-008-gallery-shell.md)
+- [BB-010 SHA-256 Upload Verification](tasks/BB-010-sha256-verification.md)
+- [BB-011 Backup Worker Verification](tasks/BB-011-backup-worker-verify.md)
+- [BB-012 Thumbnail Generation Worker](tasks/BB-012-thumbnail-worker.md)
+- [BB-013 Gallery Hash Display & Verification](tasks/BB-013-gallery-hash-display.md)
+- [BB-014 Real Reset-Data](tasks/BB-014-real-reset-data.md)
+- [BB-015 Backup Status Screen](tasks/BB-015-backup-status-screen.md)
+- [BB-016 Multi-Drive Storage](tasks/BB-016-multi-drive-storage.md)
+- [BB-017 Foreground Sync Scheduler](tasks/BB-017-sync-scheduler.md)

@@ -4,6 +4,43 @@
 
 Status: `In Progress`
 
+- Implemented BB-014: real reset-data.
+- The admin reset-data endpoint now deletes a user's stored files for real
+  (bytes on every drive, cached thumbnails, and metadata rows). The files
+  store gained `DeleteUserData`, injected into the auth store via
+  `SetDataResetter` to avoid an auth→files import cycle. Live smoke test:
+  reset reported "Removed 7 backed-up file(s)" and the file list came back
+  empty.
+- Implemented BB-016: multi-drive storage (two SD cards).
+- Migration v4 adds `drives`, `settings`, and `files.drive_id`. Extra drive
+  roots come from `BITBITES_DRIVE_DIRS`; drive 0 is always the primary root.
+  In mirror mode every upload is written to every online drive and reads fall
+  back across drives; in independent mode uploads spread round-robin. New
+  `GET /api/drives` and admin `PUT /api/drives/mode`. Verified live: a mirror
+  upload landed in both drive roots, and after switching to independent six
+  uploads alternated drive 0/drive 1.
+- Implemented BB-015: backup status screen.
+- New Backups tab: job list with status badges and progress counts, per-item
+  detail modal (statuses + errors), pull-to-refresh, and "Back up now" which
+  enqueues every stored file as an item with its `fileId` so the worker
+  SHA-256-verifies them.
+- Implemented BB-017: foreground sync scheduler.
+- `src/sync.ts` persists the set of uploaded photo URIs and the sync schedule
+  (enabled, interval minutes, duration minutes) in AsyncStorage. A
+  `useSyncScheduler` loop in the app checks the schedule every 30 s while the
+  app is open and, when a window is due, uploads not-yet-backed-up local
+  photos for the configured duration. The Backups screen edits the schedule
+  (e.g. run 10 min every hour) and shows the last sync start. Gallery uploads
+  use the same persistent tracking so nothing is ever re-uploaded.
+- Verified with `go test ./...`, `go vet`, `tsc --noEmit`, and a live smoke
+  test of drives/reset-data.
+- Implemented BB-011: backup worker verification.
+- Backup items gain an optional `fileId` (migration v2 in `backups.db`); `claimNextJob` now returns the job's user id, and `ProcessItem` is `func(userID, item) error`. `main.go` wires the hook to the files store's `Verify`, so backed-up items referencing an uploaded file are checked against its SHA-256 digest — items with a missing/corrupt file fail with a useful message, items without a file id pass through as before.
+- Implemented BB-012: thumbnail generation worker.
+- Files store gains `thumbnail_status` (migration v3, existing images backfilled); new raster uploads are queued `pending`, and a new background worker (one file at a time, like the backup worker) generates and caches `<fileID>.thumb.jpg`. The thumbnail endpoint serves the cache when ready and falls back to on-demand generation (original bytes for undecodable formats). Deletes remove the cached thumb; interrupted `processing` jobs reset to `pending` on boot.
+- Implemented BB-013: gallery hash display.
+- Gallery photo viewer shows `sha256 <first-12-chars>…` for server photos with a Verify button that calls `GET /api/files/{id}/hash` and reports ✓ Intact / ✗ Mismatch.
+- Verified with `go test ./...`, `go vet`, `tsc --noEmit`, and a live smoke test (PNG upload → cached JPEG thumbnail served; backup item with valid `fileId` completes; item with `fileId` 9999 fails with "file not found").
 - Implemented BB-010: SHA-256 upload verification.
 - Backend: files store computes a SHA-256 digest while streaming each upload (no extra disk pass) and stores it in a new `sha256` column (migration v2); legacy records get backfilled on store open. New `GET /api/files/{id}/hash` endpoint recomputes the digest from disk and returns `{ file, verified }`, user-scoped like every other file route. `sha256` is now part of every file record (upload/list/hash).
 - Frontend: `BackedUpFile` gains `sha256`; added a `getFileHash` helper.

@@ -30,11 +30,18 @@ import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import {
   AuthUser,
   BackedUpFile,
+  BackupJob,
+  BackupJobWithItems,
+  createBackup,
   deleteFile,
   deleteUser,
   fileContentUrl,
   fileThumbnailUrl,
+  getBackup,
   getBootstrapState,
+  getDrives,
+  getFileHash,
+  listBackups,
   listFiles,
   listUsers,
   login,
@@ -42,10 +49,22 @@ import {
   me,
   register,
   resetUserData,
+  setDriveMode,
   updateUser,
   uploadFile
 } from "./src/api";
 import { clearToken, getSavedToken, saveToken } from "./src/storage";
+import {
+  DEFAULT_SYNC_SETTINGS,
+  SyncSettings,
+  getLastSyncStart,
+  isSyncDue,
+  loadSyncSettings,
+  loadUploadedUris,
+  markUploaded,
+  saveSyncSettings,
+  setLastSyncStart
+} from "./src/sync";
 
 type Mode = "loading" | "register" | "login" | "main";
 
@@ -274,6 +293,76 @@ function HomeScreen({
   );
 }
 
+// runSyncWindow uploads every local photo that is not yet backed up, for up to
+// durationMs, returning how many uploads completed. Called by the foreground
+// sync scheduler while the app is open.
+async function runSyncWindow(token: string, durationMs: number) {
+  const deadline = Date.now() + durationMs;
+  const [photos, uploaded] = await Promise.all([collectLocalPhotos(), loadUploadedUris()]);
+  const uploadedSet = new Set(uploaded);
+  const pending = photos.filter((photo) => !uploadedSet.has(photo.uri));
+
+  let done = 0;
+  for (const photo of pending) {
+    if (Date.now() >= deadline) {
+      break;
+    }
+    try {
+      const uri = await uploadableUri(photo);
+      await uploadFile(token, {
+        uri,
+        name: photo.fileName,
+        mimeType: photo.mimeType
+      });
+      await markUploaded(photo.uri);
+      done += 1;
+    } catch {
+      // Skip photos that fail to upload and keep going; the next sync window
+      // will retry them.
+    }
+  }
+  return done;
+}
+
+// useSyncScheduler runs the foreground sync loop while the app is open: it
+// checks the configured schedule every 30 seconds, and when a window is due it
+// uploads not-yet-backed-up photos for the configured duration. Background
+// execution is a future enhancement (expo-background-task); in Expo Go the
+// app must be open for sync to run.
+function useSyncScheduler(token: string) {
+  const busyRef = useRef(false);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function tick() {
+      if (cancelled || busyRef.current) {
+        return;
+      }
+      const settings = await loadSyncSettings();
+      if (!(await isSyncDue(settings))) {
+        return;
+      }
+      busyRef.current = true;
+      try {
+        await setLastSyncStart(Date.now());
+        await runSyncWindow(token, settings.durationMinutes * 60 * 1000);
+      } catch (error) {
+        console.warn("sync window failed", error);
+      } finally {
+        busyRef.current = false;
+      }
+    }
+
+    tick();
+    const timer = setInterval(tick, 30_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [token]);
+}
+
 const Tab = createBottomTabNavigator();
 
 function MainTabs({
@@ -285,6 +374,7 @@ function MainTabs({
   token: string;
   onLogout: () => Promise<void>;
 }) {
+  useSyncScheduler(token);
   return (
     <Tab.Navigator
       screenOptions={{
@@ -312,6 +402,14 @@ function MainTabs({
         }}
       >
         {() => <GalleryScreen user={user} token={token} />}
+      </Tab.Screen>
+      <Tab.Screen
+        name="Backups"
+        options={{
+          tabBarIcon: ({ color, size }) => <Ionicons name="cloud-upload" color={color} size={size} />
+        }}
+      >
+        {() => <BackupsScreen user={user} token={token} />}
       </Tab.Screen>
       <Tab.Screen
         name="Documents"
@@ -396,10 +494,68 @@ function mimeTypeForFile(name: string) {
   return "image/jpeg";
 }
 
+// uploadableUri resolves a media-library asset to a URI the upload call can
+// stream (ph:// or content:// URIs cannot be sent via FormData).
+async function uploadableUri(photo: LocalPhoto) {
+  if (photo.displayUri) {
+    return photo.displayUri;
+  }
+  if (!photo.assetId) {
+    return photo.uri;
+  }
+  return readableLocalUri(photo.assetId, photo.uri);
+}
+
+// collectLocalPhotos scans the device's media library for photos the app can
+// display and upload. Used by the gallery screen and the sync scheduler.
+async function collectLocalPhotos(): Promise<LocalPhoto[]> {
+  if (Platform.OS === "web") {
+    return [];
+  }
+  const permission = await MediaLibrary.requestPermissionsAsync(false, ["photo"]);
+  if (!permission.granted) {
+    return [];
+  }
+  const assets: MediaLibrary.Asset[] = [];
+  let after: string | undefined;
+  let hasNextPage = true;
+  while (hasNextPage && assets.length < MAX_LOCAL_PHOTOS) {
+    const page = await MediaLibrary.getAssetsAsync({
+      first: 100,
+      after,
+      mediaType: ["photo"],
+      sortBy: [["creationTime", false]]
+    });
+    assets.push(...page.assets);
+    hasNextPage = page.hasNextPage;
+    after = page.endCursor;
+  }
+  return Promise.all(
+    assets.map(async (asset) => ({
+      assetId: asset.id,
+      uri: asset.uri,
+      displayUri: await readableLocalUri(asset.id, asset.uri),
+      fileName: asset.filename,
+      mimeType: mimeTypeForFile(asset.filename)
+    }))
+  );
+}
+
 function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
   const [serverFiles, setServerFiles] = useState<BackedUpFile[]>([]);
   const [localPhotos, setLocalPhotos] = useState<LocalPhoto[]>([]);
   const [uploadedLocalUris, setUploadedLocalUris] = useState<Set<string>>(new Set());
+
+  // Restore the set of photos already backed up so a restart never re-uploads
+  // photos that are already on the server.
+  useEffect(() => {
+    loadUploadedUris().then((uris) => setUploadedLocalUris(new Set(uris)));
+  }, []);
+
+  async function recordUpload(uri: string) {
+    setUploadedLocalUris((prev) => new Set(prev).add(uri));
+    await markUploaded(uri);
+  }
   const [loading, setLoading] = useState(true);
   const [picking, setPicking] = useState(false);
   const [uploadingUri, setUploadingUri] = useState<string | null>(null);
@@ -428,38 +584,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
   }
 
   async function loadLocalPhotos() {
-    if (Platform.OS === "web") {
-      return;
-    }
-    const permission = await MediaLibrary.requestPermissionsAsync(false, ["photo"]);
-    if (!permission.granted) {
-      return;
-    }
-    const assets: MediaLibrary.Asset[] = [];
-    let after: string | undefined;
-    let hasNextPage = true;
-    while (hasNextPage && assets.length < MAX_LOCAL_PHOTOS) {
-      const page = await MediaLibrary.getAssetsAsync({
-        first: 100,
-        after,
-        mediaType: ["photo"],
-        sortBy: [["creationTime", false]]
-      });
-      assets.push(...page.assets);
-      hasNextPage = page.hasNextPage;
-      after = page.endCursor;
-    }
-    setLocalPhotos(
-      await Promise.all(
-        assets.map(async (asset) => ({
-          assetId: asset.id,
-          uri: asset.uri,
-          displayUri: await readableLocalUri(asset.id, asset.uri),
-          fileName: asset.filename,
-          mimeType: mimeTypeForFile(asset.filename)
-        }))
-      )
-    );
+    setLocalPhotos(await collectLocalPhotos());
   }
 
   useEffect(() => {
@@ -508,7 +633,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
             // The server reports the exact byte count it stored, so the
             // confirmation proves the photo data really transferred.
             lastVerified = { name: created.file.name, size: created.file.size };
-            setUploadedLocalUris((prev) => new Set(prev).add(photo.uri));
+            await recordUpload(photo.uri);
           } catch {
             failed += 1;
           }
@@ -547,23 +672,13 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
         name: photo.fileName,
         mimeType: photo.mimeType
       });
-      setUploadedLocalUris((prev) => new Set(prev).add(photo.uri));
+      await recordUpload(photo.uri);
       await refresh();
     } catch (error) {
       Alert.alert("Upload failed", error instanceof Error ? error.message : "Try again.");
     } finally {
       setUploadingUri(null);
     }
-  }
-
-  async function uploadableUri(photo: LocalPhoto) {
-    if (photo.displayUri) {
-      return photo.displayUri;
-    }
-    if (!photo.assetId) {
-      return photo.uri;
-    }
-    return readableLocalUri(photo.assetId, photo.uri);
   }
 
   function confirmDelete(file: BackedUpFile) {
@@ -1047,6 +1162,12 @@ function ZoomableImage({ source, onTap }: { source: ImageSourcePropType; onTap: 
   );
 }
 
+// shortHash renders the start of a SHA-256 digest for display; the full hash
+// is shown by the verify action.
+function shortHash(sha256: string) {
+  return sha256.length > 12 ? `${sha256.slice(0, 12)}…` : sha256;
+}
+
 function PhotoViewer({
   photos,
   index,
@@ -1065,13 +1186,37 @@ function PhotoViewer({
   const { width, height } = useWindowDimensions();
   const scrollRef = useRef<ScrollView>(null);
   const photo = photos[index];
+  const [verifying, setVerifying] = useState(false);
+  const [verifyResult, setVerifyResult] = useState<"verified" | "corrupt" | null>(null);
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ x: width * index, y: 0, animated: false });
+    // Reset the per-photo verification state when navigating between photos.
+    setVerifyResult(null);
+    setVerifying(false);
   }, [index, width]);
 
   if (!photo) {
     return null;
+  }
+
+  async function verifyIntegrity() {
+    if (photo.kind !== "server") {
+      return;
+    }
+    setVerifying(true);
+    setVerifyResult(null);
+    try {
+      const result = await getFileHash(token, photo.file.id);
+      setVerifyResult(result.verified ? "verified" : "corrupt");
+    } catch (error) {
+      Alert.alert(
+        "Verification failed",
+        error instanceof Error ? error.message : "Could not verify this photo."
+      );
+    } finally {
+      setVerifying(false);
+    }
   }
 
   function sourceFor(item: ViewerPhoto): ImageSourcePropType {
@@ -1137,6 +1282,26 @@ function PhotoViewer({
                 <Text style={styles.viewerMeta}>
                   {new Date(photo.file.createdAt).toLocaleString()}
                 </Text>
+                <View style={styles.viewerHashRow}>
+                  <Text style={styles.viewerHash}>
+                    sha256 {shortHash(photo.file.sha256)}
+                  </Text>
+                  <Pressable
+                    disabled={verifying}
+                    onPress={verifyIntegrity}
+                    style={({ pressed }) => [styles.viewerVerifyButton, pressed && styles.pressed]}
+                  >
+                    {verifying ? (
+                      <ActivityIndicator color="#ffffff" size="small" />
+                    ) : verifyResult === "verified" ? (
+                      <Text style={styles.viewerVerifyText}>✓ Intact</Text>
+                    ) : verifyResult === "corrupt" ? (
+                      <Text style={styles.viewerVerifyBad}>✗ Mismatch</Text>
+                    ) : (
+                      <Text style={styles.viewerVerifyText}>Verify</Text>
+                    )}
+                  </Pressable>
+                </View>
               </>
             ) : (
               <Text style={styles.viewerMeta}>{photo.photo.mimeType}</Text>
@@ -1148,6 +1313,268 @@ function PhotoViewer({
         </View>
       </View>
     </Modal>
+  );
+}
+
+function BackupsScreen({ user, token }: { user: AuthUser; token: string }) {
+  const [jobs, setJobs] = useState<BackupJob[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [creating, setCreating] = useState(false);
+  const [selectedJob, setSelectedJob] = useState<BackupJobWithItems | null>(null);
+  const [settings, setSettings] = useState<SyncSettings>(DEFAULT_SYNC_SETTINGS);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [lastSyncLabel, setLastSyncLabel] = useState<string | null>(null);
+
+  async function refresh() {
+    const response = await listBackups(token);
+    setJobs(response.jobs ?? []);
+  }
+
+  useEffect(() => {
+    Promise.all([refresh(), loadSyncSettings()])
+      .then(([, saved]) => {
+        setSettings(saved);
+        return getLastSyncStart();
+      })
+      .then((last) => {
+        if (last) {
+          setLastSyncLabel(new Date(last).toLocaleString());
+        }
+      })
+      .catch((error) =>
+        Alert.alert("Could not load backups", error instanceof Error ? error.message : "Try again.")
+      )
+      .finally(() => setLoading(false));
+  }, [token]);
+
+  async function startBackup() {
+    setCreating(true);
+    try {
+      // Back up every stored file: the worker verifies each against its
+      // SHA-256 digest, so a completed job means the stored bytes are intact.
+      const filesResponse = await listFiles(token);
+      const items = (filesResponse.files ?? []).map((file) => ({
+        name: file.name,
+        size: file.size,
+        fileId: file.id
+      }));
+      if (items.length === 0) {
+        Alert.alert("Nothing to back up", "Upload some photos first, then start a backup.");
+        return;
+      }
+      await createBackup(token, `Backup ${new Date().toLocaleString()}`, items);
+      await refresh();
+    } catch (error) {
+      Alert.alert("Could not start backup", error instanceof Error ? error.message : "Try again.");
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  async function openJob(job: BackupJob) {
+    try {
+      const detail = await getBackup(token, job.id);
+      setSelectedJob(detail);
+    } catch (error) {
+      Alert.alert("Could not load backup", error instanceof Error ? error.message : "Try again.");
+    }
+  }
+
+  async function saveSettings() {
+    setSavingSettings(true);
+    try {
+      await saveSyncSettings(settings);
+      Alert.alert("Sync settings saved", "The schedule is applied while the app is open.");
+    } catch (error) {
+      Alert.alert("Could not save settings", error instanceof Error ? error.message : "Try again.");
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  function jobStatusColor(status: string) {
+    switch (status) {
+      case "completed":
+        return "#16a34a";
+      case "failed":
+        return "#dc2626";
+      case "running":
+      case "queued":
+        return "#0f766e";
+      default:
+        return "#64748b";
+    }
+  }
+
+  function progressLabel(job: BackupJob) {
+    const { total, completed, failed } = job.counts;
+    if (total === 0) {
+      return "No items";
+    }
+    return `${completed}/${total} done${failed > 0 ? ` · ${failed} failed` : ""}`;
+  }
+
+  return (
+    <View style={styles.galleryRoot}>
+      <ScrollView
+        contentContainerStyle={styles.galleryContent}
+        refreshControl={
+          <RefreshControl
+            onRefresh={async () => {
+              try {
+                await refresh();
+              } catch (error) {
+                Alert.alert("Refresh failed", error instanceof Error ? error.message : "Try again.");
+              }
+            }}
+            refreshing={loading}
+            tintColor="#0f766e"
+          />
+        }
+        style={styles.galleryScroll}
+      >
+        <View style={styles.galleryHeader}>
+          <View>
+            <Text style={styles.adminTitle}>Backups</Text>
+            <Text style={styles.gallerySubtitle}>Signed in as {user.username}</Text>
+          </View>
+          <Pressable
+            disabled={creating}
+            onPress={startBackup}
+            style={({ pressed }) => [styles.primaryButton, styles.smallButton, pressed && styles.pressed, creating && styles.disabled]}
+          >
+            <Text style={styles.primaryText}>{creating ? "Starting..." : "Back up now"}</Text>
+          </Pressable>
+        </View>
+
+        <View style={styles.statusPanel}>
+          <Text style={styles.panelTitle}>Sync schedule</Text>
+          <Text style={styles.panelBody}>
+            {settings.enabled
+              ? `Sync runs for ${settings.durationMinutes} min every ${settings.intervalMinutes} min while the app is open.`
+              : "Automatic sync is off. Turn it on to upload not-yet-backed-up photos on a schedule."}
+          </Text>
+          <View style={styles.switchRow}>
+            <Text style={styles.switchLabel}>Automatic sync</Text>
+            <Switch
+              onValueChange={(enabled) => setSettings((prev) => ({ ...prev, enabled }))}
+              thumbColor={settings.enabled ? "#0f766e" : "#e2e8f0"}
+              trackColor={{ false: "#cbd5e1", true: "#99c7c1" }}
+              value={settings.enabled}
+            />
+          </View>
+          {settings.enabled ? (
+            <>
+              <View style={styles.syncRow}>
+                <View style={styles.syncField}>
+                  <Text style={styles.label}>Start every (min)</Text>
+                  <TextInput
+                    keyboardType="number-pad"
+                    onChangeText={(text) =>
+                      setSettings((prev) => ({
+                        ...prev,
+                        intervalMinutes: Math.max(1, parseInt(text, 10) || 1)
+                      }))
+                    }
+                    style={styles.input}
+                    value={String(settings.intervalMinutes)}
+                  />
+                </View>
+                <View style={styles.syncField}>
+                  <Text style={styles.label}>Run for (min)</Text>
+                  <TextInput
+                    keyboardType="number-pad"
+                    onChangeText={(text) =>
+                      setSettings((prev) => ({
+                        ...prev,
+                        durationMinutes: Math.max(1, parseInt(text, 10) || 1)
+                      }))
+                    }
+                    style={styles.input}
+                    value={String(settings.durationMinutes)}
+                  />
+                </View>
+              </View>
+              <Pressable
+                disabled={savingSettings}
+                onPress={saveSettings}
+                style={({ pressed }) => [styles.primaryButton, pressed && styles.pressed, savingSettings && styles.disabled]}
+              >
+                <Text style={styles.primaryText}>{savingSettings ? "Saving..." : "Save Schedule"}</Text>
+              </Pressable>
+            </>
+          ) : null}
+          {lastSyncLabel ? <Text style={styles.hintText}>Last sync started: {lastSyncLabel}</Text> : null}
+        </View>
+
+        <View style={styles.statusPanel}>
+          <Text style={styles.panelTitle}>Jobs ({jobs.length})</Text>
+          {loading ? (
+            <ActivityIndicator color="#0f766e" style={styles.userLoading} />
+          ) : jobs.length === 0 ? (
+            <Text style={styles.panelBody}>No backup jobs yet. Tap “Back up now” to verify your stored files.</Text>
+          ) : (
+            jobs.map((job) => (
+              <Pressable
+                key={job.id}
+                onPress={() => openJob(job)}
+                style={({ pressed }) => [styles.jobRow, pressed && styles.pressed]}
+              >
+                <View style={styles.userInfo}>
+                  <Text numberOfLines={1} style={styles.userName}>{job.name}</Text>
+                  <Text style={styles.userRole}>
+                    {new Date(job.createdAt).toLocaleString()} · {progressLabel(job)}
+                  </Text>
+                </View>
+                <View style={styles.jobBadge}>
+                  <Text style={[styles.jobBadgeText, { color: jobStatusColor(job.status) }]}>
+                    {job.status}
+                  </Text>
+                </View>
+              </Pressable>
+            ))
+          )}
+        </View>
+      </ScrollView>
+
+      <Modal
+        animationType="slide"
+        onRequestClose={() => setSelectedJob(null)}
+        transparent
+        visible={selectedJob !== null}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+          style={styles.modalOverlay}
+        >
+          <View style={[styles.modalCard, styles.jobModalCard]}>
+            <Text style={styles.modalTitle}>{selectedJob?.job.name}</Text>
+            <Text style={styles.hintText}>
+              Status: {selectedJob?.job.status} · {progressLabel(selectedJob?.job ?? { counts: { total: 0, pending: 0, processing: 0, completed: 0, failed: 0 } } as BackupJob)}
+            </Text>
+            <ScrollView style={styles.jobItemList}>
+              {(selectedJob?.items ?? []).map((item) => (
+                <View key={item.id} style={styles.jobItemRow}>
+                  <View style={styles.userInfo}>
+                    <Text numberOfLines={1} style={styles.userName}>{item.name}</Text>
+                    {item.error ? <Text style={styles.jobItemError}>{item.error}</Text> : null}
+                  </View>
+                  <Text style={[styles.jobItemStatus, { color: jobStatusColor(item.status) }]}>
+                    {item.status}
+                  </Text>
+                </View>
+              ))}
+            </ScrollView>
+            <Pressable
+              onPress={() => setSelectedJob(null)}
+              style={({ pressed }) => [styles.secondaryButton, pressed && styles.pressed]}
+            >
+              <Text style={styles.secondaryText}>Close</Text>
+            </Pressable>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+    </View>
   );
 }
 
@@ -1905,11 +2332,92 @@ const styles = StyleSheet.create({
     color: "rgba(255, 255, 255, 0.75)",
     fontSize: 12
   },
+  viewerHashRow: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 8,
+    marginTop: 4
+  },
+  viewerHash: {
+    color: "rgba(255, 255, 255, 0.85)",
+    fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
+    fontSize: 11
+  },
+  viewerVerifyButton: {
+    alignItems: "center",
+    backgroundColor: "rgba(255, 255, 255, 0.15)",
+    borderRadius: 6,
+    justifyContent: "center",
+    minHeight: 24,
+    paddingHorizontal: 8
+  },
+  viewerVerifyText: {
+    color: "#ffffff",
+    fontSize: 11,
+    fontWeight: "700"
+  },
+  viewerVerifyBad: {
+    color: "#fda4af",
+    fontSize: 11,
+    fontWeight: "700"
+  },
   viewerCounter: {
     color: "#ffffff",
     fontSize: 13,
     fontWeight: "700",
     marginLeft: 12
+  },
+  smallButton: {
+    paddingHorizontal: 16,
+    paddingVertical: 10
+  },
+  jobRow: {
+    alignItems: "center",
+    borderBottomColor: "#e2e8f0",
+    borderBottomWidth: 1,
+    flexDirection: "row",
+    gap: 12,
+    paddingVertical: 10
+  },
+  jobBadge: {
+    alignItems: "flex-end"
+  },
+  jobBadgeText: {
+    fontSize: 12,
+    fontWeight: "800",
+    textTransform: "capitalize"
+  },
+  jobModalCard: {
+    maxHeight: "80%"
+  },
+  jobItemList: {
+    marginBottom: 12,
+    marginTop: 8
+  },
+  jobItemRow: {
+    alignItems: "center",
+    borderBottomColor: "#e2e8f0",
+    borderBottomWidth: 1,
+    flexDirection: "row",
+    gap: 12,
+    paddingVertical: 8
+  },
+  jobItemStatus: {
+    fontSize: 12,
+    fontWeight: "700",
+    textTransform: "capitalize"
+  },
+  jobItemError: {
+    color: "#dc2626",
+    fontSize: 12,
+    marginTop: 2
+  },
+  syncRow: {
+    flexDirection: "row",
+    gap: 12
+  },
+  syncField: {
+    flex: 1
   },
   adminWrap: {
     flex: 1

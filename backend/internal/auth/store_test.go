@@ -311,7 +311,7 @@ func TestUpdateUserPromoteAndQuotaValidation(t *testing.T) {
 	}
 }
 
-func TestResetUserDataIsStub(t *testing.T) {
+func TestResetUserDataWithoutResetterIsStub(t *testing.T) {
 	store := newTestStore(t)
 	if _, err := store.Register("admin", "password123", nil); err != nil {
 		t.Fatal(err)
@@ -326,6 +326,41 @@ func TestResetUserDataIsStub(t *testing.T) {
 	}
 	if _, err := store.ResetUserData(99); err != ErrUserNotFound {
 		t.Fatalf("expected ErrUserNotFound, got %v", err)
+	}
+}
+
+func TestResetUserDataCallsInjectedResetter(t *testing.T) {
+	store := newTestStore(t)
+	if _, err := store.Register("admin", "password123", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	var calledID int
+	var called bool
+	store.SetDataResetter(func(id int) (int, error) {
+		called = true
+		calledID = id
+		return 7, nil
+	})
+
+	files, err := store.ResetUserData(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !called || calledID != 1 {
+		t.Fatalf("expected resetter called with id 1, called=%v id=%d", called, calledID)
+	}
+	if files != 7 {
+		t.Fatalf("expected 7 files removed from resetter, got %d", files)
+	}
+
+	// Missing user still fails before reaching the resetter.
+	called = false
+	if _, err := store.ResetUserData(99); err != ErrUserNotFound {
+		t.Fatalf("expected ErrUserNotFound, got %v", err)
+	}
+	if called {
+		t.Fatal("resetter should not be called for a missing user")
 	}
 }
 

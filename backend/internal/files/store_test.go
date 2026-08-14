@@ -74,7 +74,7 @@ func TestCreateListOpenDelete(t *testing.T) {
 	if !deleted {
 		t.Fatal("expected delete to succeed")
 	}
-	if _, err := os.Stat(store.diskPath(7, f.ID)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(store.diskPath(0, 7, f.ID)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected file removed from disk, got %v", err)
 	}
 	if deleted, err := store.Delete(7, f.ID); err != nil || deleted {
@@ -132,7 +132,7 @@ func TestVerifyDetectsCorruption(t *testing.T) {
 	}
 
 	// Corrupt the bytes on disk; verification must now fail.
-	if err := os.WriteFile(store.diskPath(1, f.ID), []byte("tampered bytes"), 0o644); err != nil {
+	if err := os.WriteFile(store.diskPath(0, 1, f.ID), []byte("tampered bytes"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, verified, err := store.Verify(1, f.ID); err != nil || verified {
@@ -169,6 +169,161 @@ func TestBackfillHashesLegacyRecords(t *testing.T) {
 	}
 	if stored.SHA256 != expected {
 		t.Fatalf("expected backfilled sha256 %q, got %q", expected, stored.SHA256)
+	}
+}
+
+func TestMirrorWritesToAllDrives(t *testing.T) {
+	root := t.TempDir()
+	extra := t.TempDir()
+	store, err := NewStore(filepath.Join(t.TempDir(), "files.db"), root, extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	f, err := store.Create(1, "photo.jpg", "image/jpeg", 0, strings.NewReader("mirrored-bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Both drives hold the bytes.
+	for _, drive := range store.drives {
+		content, err := os.ReadFile(store.diskPath(drive.ID, 1, f.ID))
+		if err != nil {
+			t.Fatalf("drive %d missing copy: %v", drive.ID, err)
+		}
+		if string(content) != "mirrored-bytes" {
+			t.Fatalf("drive %d has wrong content %q", drive.ID, content)
+		}
+	}
+
+	// Reading works from the canonical drive even if the extra drive is gone.
+	if err := os.RemoveAll(extra); err != nil {
+		t.Fatal(err)
+	}
+	handle, _, err := store.Open(1, f.ID)
+	if err != nil {
+		t.Fatalf("expected open to fall back to primary drive: %v", err)
+	}
+	handle.Close()
+
+	// Deleting removes copies from every drive.
+	if _, err := store.Delete(1, f.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(store.diskPath(0, 1, f.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected primary copy removed, got %v", err)
+	}
+}
+
+func TestIndependentModeSpreadsAcrossDrives(t *testing.T) {
+	root := t.TempDir()
+	extra := t.TempDir()
+	store, err := NewStore(filepath.Join(t.TempDir(), "files.db"), root, extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	if err := store.SetDriveMode(DriveModeIndependent); err != nil {
+		t.Fatal(err)
+	}
+
+	// A handful of uploads should land on both drives across calls.
+	seen := map[int]bool{}
+	for i := 0; i < 8; i++ {
+		f, err := store.Create(1, "a.bin", "application/octet-stream", 0, strings.NewReader(strings.Repeat("x", 100)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[f.DriveID] = true
+	}
+	if len(seen) < 2 {
+		t.Fatalf("expected files to spread across both drives, saw only %v", seen)
+	}
+
+	// The mode persists in settings.
+	mode, err := store.DriveMode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode != DriveModeIndependent {
+		t.Fatalf("expected independent mode, got %q", mode)
+	}
+	if err := store.SetDriveMode("bogus"); err == nil {
+		t.Fatal("expected error for invalid drive mode")
+	}
+}
+
+func TestDeleteUserDataRemovesEverything(t *testing.T) {
+	root := t.TempDir()
+	extra := t.TempDir()
+	store, err := NewStore(filepath.Join(t.TempDir(), "files.db"), root, extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	f, err := store.Create(1, "a.txt", "text/plain", 0, strings.NewReader("data a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Create(1, "b.txt", "text/plain", 0, strings.NewReader("data b")); err != nil {
+		t.Fatal(err)
+	}
+	// Another user's files must survive.
+	if _, err := store.Create(2, "c.txt", "text/plain", 0, strings.NewReader("data c")); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := store.DeleteUserData(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed != 2 {
+		t.Fatalf("expected 2 files removed, got %d", removed)
+	}
+
+	files, err := store.ListByUser(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 0 {
+		t.Fatalf("expected user 1 to have no files, got %+v", files)
+	}
+	// Bytes gone from both drives.
+	if _, err := os.Stat(store.diskPath(0, 1, f.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected user 1 file bytes removed, got %v", err)
+	}
+	if _, err := os.Stat(store.diskPath(1, 1, f.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected user 1 file removed from extra drive, got %v", err)
+	}
+	// User 2 is untouched.
+	others, err := store.ListByUser(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(others) != 1 {
+		t.Fatalf("expected user 2 file to survive, got %+v", others)
+	}
+}
+
+func TestDrivesReportsOnlineStatus(t *testing.T) {
+	root := t.TempDir()
+	store, err := NewStore(filepath.Join(t.TempDir(), "files.db"), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	drives, err := store.Drives()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(drives) != 1 {
+		t.Fatalf("expected 1 drive, got %+v", drives)
+	}
+	if !drives[0].Online {
+		t.Fatal("expected primary drive to be online")
 	}
 }
 

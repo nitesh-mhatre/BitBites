@@ -85,9 +85,20 @@ type session struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-// Store persists users and sessions in a SQLite database.
+// Store persists users and sessions in a SQLite database. dataResetter, when
+// set, wipes a user's backed-up file data; it is injected by the server so the
+// auth package does not depend on the files package.
 type Store struct {
-	db *sql.DB
+	db          *sql.DB
+	dataResetter func(id int) (int, error)
+}
+
+// SetDataResetter registers a callback that deletes a user's backed-up file
+// data (bytes, thumbnails, metadata) and returns how many files were removed.
+// The auth package cannot import the files package directly (files imports
+// auth), so the server wires this hook at startup.
+func (s *Store) SetDataResetter(fn func(id int) (int, error)) {
+	s.dataResetter = fn
 }
 
 // NewStore opens (creating if needed) the SQLite database at dbPath, applies
@@ -453,9 +464,9 @@ func (s *Store) UpdateUser(id int, update UserUpdate) (PublicUser, error) {
 	return publicUser(current), nil
 }
 
-// ResetUserData wipes a user's backed-up data. File storage does not exist
-// yet (BB-006), so this is a stub that returns the number of files removed
-// (always 0) and otherwise succeeds.
+// ResetUserData wipes a user's backed-up data. When the server has wired a
+// data resetter (the files store), it deletes the user's stored files and
+// returns how many were removed; otherwise it is a no-op stub.
 func (s *Store) ResetUserData(id int) (int, error) {
 	var exists int
 	err := s.db.QueryRow("SELECT COUNT(*) FROM users WHERE id = ?", id).Scan(&exists)
@@ -464,6 +475,9 @@ func (s *Store) ResetUserData(id int) (int, error) {
 	}
 	if exists == 0 {
 		return 0, ErrUserNotFound
+	}
+	if s.dataResetter != nil {
+		return s.dataResetter(id)
 	}
 	return 0, nil
 }

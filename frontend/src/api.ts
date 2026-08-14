@@ -36,6 +36,50 @@ export type FileHashResult = {
   verified: boolean;
 };
 
+export type Drive = {
+  id: number;
+  path: string;
+  online: boolean;
+};
+
+export type DrivesResult = {
+  mode: string;
+  drives: Drive[];
+};
+
+export type BackupItem = {
+  id: number;
+  name: string;
+  size: number;
+  fileId?: number;
+  status: string;
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type BackupJob = {
+  id: number;
+  userId: number;
+  name: string;
+  status: string;
+  createdAt: string;
+  startedAt?: string;
+  finishedAt?: string;
+  counts: {
+    total: number;
+    pending: number;
+    processing: number;
+    completed: number;
+    failed: number;
+  };
+};
+
+export type BackupJobWithItems = {
+  job: BackupJob;
+  items: BackupItem[];
+};
+
 declare const process: {
   env: {
     EXPO_PUBLIC_API_URL?: string;
@@ -194,6 +238,40 @@ export async function getFileHash(token: string, id: number) {
 
 export async function deleteFile(token: string, id: number) {
   return request<void>(`/api/files/${id}`, { method: "DELETE" }, token);
+}
+
+export async function getDrives(token: string) {
+  return request<DrivesResult>("/api/drives", {}, token);
+}
+
+export async function setDriveMode(token: string, mode: string) {
+  return request<DrivesResult>(
+    "/api/drives/mode",
+    {
+      method: "PUT",
+      body: JSON.stringify({ mode })
+    },
+    token
+  );
+}
+
+export async function listBackups(token: string) {
+  return request<{ jobs: BackupJob[] }>("/api/backups", {}, token);
+}
+
+export async function getBackup(token: string, id: number) {
+  return request<BackupJobWithItems>(`/api/backups/${id}`, {}, token);
+}
+
+export async function createBackup(token: string, name: string, items: { name: string; size: number; fileId?: number }[]) {
+  return request<BackupJobWithItems>(
+    "/api/backups",
+    {
+      method: "POST",
+      body: JSON.stringify({ name, items })
+    },
+    token
+  );
 }
 
 export function fileContentUrl(id: number) {

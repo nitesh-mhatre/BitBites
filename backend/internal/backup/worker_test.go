@@ -63,7 +63,10 @@ func TestWorkerProcessesJobsSequentially(t *testing.T) {
 
 func TestWorkerRecordsItemFailures(t *testing.T) {
 	store := newTestStore(t)
-	worker := NewWorker(store, func(item Item) error {
+	worker := NewWorker(store, func(userID int, item Item) error {
+		if userID != 1 {
+			return errors.New("wrong user")
+		}
 		if strings.HasPrefix(item.Name, "bad") {
 			return errors.New("source file unreadable")
 		}
@@ -95,6 +98,48 @@ func TestWorkerRecordsItemFailures(t *testing.T) {
 	}
 }
 
+func TestWorkerVerifiesItemsWithFileID(t *testing.T) {
+	store := newTestStore(t)
+
+	// A hook that mimics the server wiring: verify the item only when it
+	// carries a file id, using the job owner's id.
+	verified := map[int]bool{}
+	worker := NewWorker(store, func(userID int, item Item) error {
+		if item.FileID == 0 {
+			return nil
+		}
+		if userID != 7 {
+			return errors.New("item owned by another user")
+		}
+		verified[item.FileID] = true
+		return nil
+	})
+
+	job, err := store.CreateJob(7, "verified", []ItemSpec{
+		{Name: "a.jpg", Size: 1, FileID: 10},
+		{Name: "b.txt", Size: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	worker.processQueued()
+
+	detail, err := store.GetJob(7, job.Job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.Job.Status != JobCompleted || detail.Job.Counts.Completed != 2 {
+		t.Fatalf("expected job completed with 2 items, got %+v", detail.Job)
+	}
+	if !verified[10] {
+		t.Fatal("expected item with file id 10 to reach the verify hook")
+	}
+	if detail.Items[0].FileID != 10 {
+		t.Fatalf("expected persisted file id 10, got %+v", detail.Items[0])
+	}
+}
+
 func TestWorkerResumesInterruptedJob(t *testing.T) {
 	store := newTestStore(t)
 	worker := NewWorker(store, nil)
@@ -110,7 +155,7 @@ func TestWorkerResumesInterruptedJob(t *testing.T) {
 
 	// Simulate a crash mid-run: the job was claimed and the first item made
 	// it through before the server stopped.
-	jobID, err := store.claimNextJob()
+	jobID, _, err := store.claimNextJob()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,14 +168,17 @@ func TestWorkerResumesInterruptedJob(t *testing.T) {
 	if err := store.resetInterrupted(); err != nil {
 		t.Fatal(err)
 	}
-	again, err := store.claimNextJob()
+	again, userID, err := store.claimNextJob()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if again != job.Job.ID {
 		t.Fatalf("expected job %d to resume, got %d", job.Job.ID, again)
 	}
-	worker.runJob(again)
+	if userID != 1 {
+		t.Fatalf("expected claimed job user id 1, got %d", userID)
+	}
+	worker.runJob(again, userID)
 
 	detail, err := store.GetJob(1, job.Job.ID)
 	if err != nil {

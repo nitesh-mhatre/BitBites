@@ -43,9 +43,9 @@ Status: `In Progress`
 Status: `In Progress`
 
 - [x] List uploaded photos/videos.
-- [ ] Show backup status.
+- [x] Show backup status (Backups tab + sync scheduler).
 - [ ] Add media detail view.
-- [ ] Prepare thumbnail worker task.
+- [x] Prepare thumbnail worker task.
 
 ## Milestone 5: Documents and Music
 

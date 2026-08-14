@@ -31,10 +31,13 @@ var (
 	ErrNotFound = errors.New("backup job not found")
 )
 
-// ItemSpec is the client-side description of one file to back up.
+// ItemSpec is the client-side description of one file to back up. FileID is
+// optional: when set, the worker verifies the stored upload with that id
+// (SHA-256) instead of only marking the item done.
 type ItemSpec struct {
-	Name string `json:"name"`
-	Size int64  `json:"size"`
+	Name   string `json:"name"`
+	Size   int64  `json:"size"`
+	FileID int    `json:"fileId,omitempty"`
 }
 
 // Item is one file inside a backup job, with its own progress state.
@@ -42,6 +45,7 @@ type Item struct {
 	ID        int       `json:"id"`
 	Name      string    `json:"name"`
 	Size      int64     `json:"size"`
+	FileID    int       `json:"fileId,omitempty"`
 	Status    string    `json:"status"`
 	Error     string    `json:"error,omitempty"`
 	CreatedAt time.Time `json:"createdAt"`
@@ -101,6 +105,9 @@ var migrations = []string{
 	CREATE INDEX IF NOT EXISTS idx_backup_jobs_user_id ON backup_jobs(user_id);
 	CREATE INDEX IF NOT EXISTS idx_backup_jobs_status ON backup_jobs(status);
 	CREATE INDEX IF NOT EXISTS idx_backup_items_job_id ON backup_items(job_id);`,
+	// v2: optional link to the uploaded file id so the worker can verify the
+	// backed-up item against the stored file's SHA-256 digest.
+	`ALTER TABLE backup_items ADD COLUMN file_id INTEGER NOT NULL DEFAULT 0;`,
 }
 
 // Store persists backup jobs and per-item progress in SQLite.
@@ -222,8 +229,8 @@ func (s *Store) CreateJob(userID int, name string, items []ItemSpec) (JobWithIte
 			continue
 		}
 		it, err := tx.Exec(
-			"INSERT INTO backup_items (job_id, name, size, status, error, created_at, updated_at) VALUES (?, ?, ?, ?, NULL, ?, ?)",
-			jobID, spec.Name, spec.Size, ItemPending, formatTime(now), formatTime(now),
+			"INSERT INTO backup_items (job_id, name, size, file_id, status, error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)",
+			jobID, spec.Name, spec.Size, spec.FileID, ItemPending, formatTime(now), formatTime(now),
 		)
 		if err != nil {
 			return JobWithItems{}, err
@@ -236,6 +243,7 @@ func (s *Store) CreateJob(userID int, name string, items []ItemSpec) (JobWithIte
 			ID:        int(itemID),
 			Name:      spec.Name,
 			Size:      spec.Size,
+			FileID:    spec.FileID,
 			Status:    ItemPending,
 			CreatedAt: now,
 			UpdatedAt: now,
@@ -311,7 +319,7 @@ func (s *Store) GetJob(userID, id int) (JobWithItems, error) {
 	}
 
 	rows, err := s.db.Query(
-		`SELECT id, name, size, status, error, created_at, updated_at
+		`SELECT id, name, size, file_id, status, error, created_at, updated_at
 		 FROM backup_items WHERE job_id = ? ORDER BY id`,
 		id,
 	)
@@ -325,7 +333,7 @@ func (s *Store) GetJob(userID, id int) (JobWithItems, error) {
 		var item Item
 		var errText sql.NullString
 		var createdAt, updatedAt string
-		if err := rows.Scan(&item.ID, &item.Name, &item.Size, &item.Status, &errText, &createdAt, &updatedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.Name, &item.Size, &item.FileID, &item.Status, &errText, &createdAt, &updatedAt); err != nil {
 			return JobWithItems{}, err
 		}
 		item.Error = errText.String
@@ -345,46 +353,46 @@ func (s *Store) GetJob(userID, id int) (JobWithItems, error) {
 }
 
 // claimNextJob atomically moves the oldest queued job to running and returns
-// its id, or (0, nil) when there is nothing to do.
-func (s *Store) claimNextJob() (int, error) {
+// its id and the owning user id, or (0, 0, nil) when there is nothing to do.
+// The user id lets the worker verify items against that user's stored files.
+func (s *Store) claimNextJob() (jobID, userID int, err error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	defer tx.Rollback()
 
-	var id int
-	err = tx.QueryRow("SELECT id FROM backup_jobs WHERE status = ? ORDER BY id LIMIT 1", JobQueued).Scan(&id)
+	err = tx.QueryRow("SELECT id, user_id FROM backup_jobs WHERE status = ? ORDER BY id LIMIT 1", JobQueued).Scan(&jobID, &userID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, tx.Commit()
+		return 0, 0, tx.Commit()
 	}
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
 	res, err := tx.Exec(
 		"UPDATE backup_jobs SET status = ?, started_at = ? WHERE id = ? AND status = ?",
-		JobRunning, formatTime(time.Now().UTC()), id, JobQueued,
+		JobRunning, formatTime(time.Now().UTC()), jobID, JobQueued,
 	)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if n == 0 {
 		// Another worker claimed it first.
-		return 0, tx.Commit()
+		return 0, 0, tx.Commit()
 	}
-	return id, tx.Commit()
+	return jobID, userID, tx.Commit()
 }
 
 // listItems returns a job's items in insertion order. Only the worker calls
 // this on a job it has claimed.
 func (s *Store) listItems(jobID int) ([]Item, error) {
 	rows, err := s.db.Query(
-		"SELECT id, name, size, status, error, created_at, updated_at FROM backup_items WHERE job_id = ? ORDER BY id",
+		"SELECT id, name, size, file_id, status, error, created_at, updated_at FROM backup_items WHERE job_id = ? ORDER BY id",
 		jobID,
 	)
 	if err != nil {
@@ -397,7 +405,7 @@ func (s *Store) listItems(jobID int) ([]Item, error) {
 		var item Item
 		var errText sql.NullString
 		var createdAt, updatedAt string
-		if err := rows.Scan(&item.ID, &item.Name, &item.Size, &item.Status, &errText, &createdAt, &updatedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.Name, &item.Size, &item.FileID, &item.Status, &errText, &createdAt, &updatedAt); err != nil {
 			return nil, err
 		}
 		item.Error = errText.String

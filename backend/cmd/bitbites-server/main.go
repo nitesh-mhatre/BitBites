@@ -1,10 +1,12 @@
 package main
 
 import (
+	"errors"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"bitbites/backend/internal/auth"
 	"bitbites/backend/internal/backup"
@@ -21,11 +23,20 @@ func main() {
 	}
 	defer store.Close()
 
-	fileStore, err := files.NewStore(filepath.Join(dataDir, "files.db"), filepath.Join(dataDir, "files"))
+	// Additional storage drives (e.g. a second SD card) are passed as
+	// comma-separated roots; the primary data dir is always drive 0.
+	driveRoots := splitEnvList(os.Getenv("BITBITES_DRIVE_DIRS"))
+	fileStore, err := files.NewStore(filepath.Join(dataDir, "files.db"), filepath.Join(dataDir, "files"), driveRoots...)
 	if err != nil {
 		log.Fatalf("files store: %v", err)
 	}
 	defer fileStore.Close()
+
+	// Real reset-data: the admin reset-data endpoint deletes the user's
+	// stored files (bytes on all drives, thumbnails, and metadata).
+	store.SetDataResetter(func(id int) (int, error) {
+		return fileStore.DeleteUserData(id)
+	})
 
 	backupStore, err := backup.NewStore(filepath.Join(dataDir, "backups.db"))
 	if err != nil {
@@ -33,12 +44,31 @@ func main() {
 	}
 	defer backupStore.Close()
 
-	// The backup worker is a placeholder: it walks queued jobs and marks
-	// their items completed. Concurrency stays at one job at a time so the
-	// Raspberry Pi is not overloaded.
-	worker := backup.NewWorker(backupStore, nil)
+	// The backup worker walks queued jobs one at a time (low concurrency for
+	// the Raspberry Pi). When an item names an uploaded file id, the item is
+	// verified against the stored file's SHA-256 digest instead of just being
+	// marked completed; items without a file id are accepted as-is.
+	worker := backup.NewWorker(backupStore, func(userID int, item backup.Item) error {
+		if item.FileID == 0 {
+			return nil
+		}
+		_, verified, err := fileStore.Verify(userID, item.FileID)
+		if err != nil {
+			return err
+		}
+		if !verified {
+			return errors.New("stored file failed SHA-256 verification")
+		}
+		return nil
+	})
 	worker.Start()
 	defer worker.Stop()
+
+	// The thumbnail worker generates and caches JPEG thumbnails for uploaded
+	// images in the background, one at a time.
+	thumbWorker := files.NewThumbnailWorker(fileStore)
+	thumbWorker.Start()
+	defer thumbWorker.Stop()
 
 	mux := http.NewServeMux()
 	auth.RegisterRoutes(mux, store)
@@ -61,4 +91,16 @@ func env(key, fallback string) string {
 		return fallback
 	}
 	return value
+}
+
+// splitEnvList splits a comma-separated environment value into trimmed,
+// non-empty parts (used for extra storage drive roots).
+func splitEnvList(value string) []string {
+	var parts []string
+	for _, p := range strings.Split(value, ",") {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	return parts
 }
