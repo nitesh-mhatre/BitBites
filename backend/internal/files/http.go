@@ -1,11 +1,19 @@
 package files
 
 import (
+	"bytes"
 	"errors"
+	"image"
+	"image/jpeg"
+	"io"
 	"net/http"
 	"strconv"
 
 	"bitbites/backend/internal/auth"
+
+	// Register decoders so image.Decode can sniff PNG and GIF uploads.
+	_ "image/gif"
+	_ "image/png"
 )
 
 // maxMultipartMemory is how much of a multipart upload is buffered in memory
@@ -109,6 +117,55 @@ func RegisterRoutes(mux *http.ServeMux, store *Store, authStore *auth.Store) {
 		http.ServeContent(w, r, f.Name, f.CreatedAt, handle)
 	})
 
+	mux.HandleFunc("GET /api/files/{id}/thumbnail", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			// Same token-query fallback as the content endpoint so the web
+			// preview can load thumbnails too.
+			if queryToken := r.URL.Query().Get("token"); queryToken != "" {
+				user, err = authStore.UserByToken(queryToken)
+			}
+			if err != nil {
+				writeAuthError(w)
+				return
+			}
+		}
+
+		id, ok := parseFileID(w, r)
+		if !ok {
+			return
+		}
+
+		handle, f, err := store.Open(user.ID, id)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				auth.WriteError(w, http.StatusNotFound, "file not found")
+				return
+			}
+			auth.WriteError(w, http.StatusInternalServerError, "could not open file")
+			return
+		}
+		defer handle.Close()
+
+		thumb, ok := makeThumbnail(handle)
+		if !ok {
+			// Unsupported or corrupt image: serve the original so the tile
+			// still works instead of showing a broken thumbnail.
+			if _, err := handle.Seek(0, io.SeekStart); err != nil {
+				auth.WriteError(w, http.StatusInternalServerError, "could not read file")
+				return
+			}
+			w.Header().Set("Content-Type", f.ContentType)
+			w.Header().Set("Cache-Control", "private, max-age=3600")
+			http.ServeContent(w, r, f.Name, f.CreatedAt, handle)
+			return
+		}
+
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("Cache-Control", "private, max-age=86400")
+		w.Write(thumb)
+	})
+
 	mux.HandleFunc("DELETE /api/files/{id}", func(w http.ResponseWriter, r *http.Request) {
 		user, err := auth.UserFromRequest(r, authStore)
 		if err != nil {
@@ -132,6 +189,50 @@ func RegisterRoutes(mux *http.ServeMux, store *Store, authStore *auth.Store) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
+}
+
+// thumbnailMaxDimension is the longest side (in pixels) of generated
+// thumbnails; the other side scales proportionally.
+const thumbnailMaxDimension = 400
+
+// makeThumbnail decodes an image and re-encodes it as a small JPEG. It returns
+// ok=false when the file is not a decodable raster image (e.g. HEIC or WebP),
+// so callers can fall back to serving the original bytes.
+func makeThumbnail(r io.Reader) (data []byte, ok bool) {
+	src, _, err := image.Decode(r)
+	if err != nil {
+		return nil, false
+	}
+
+	bounds := src.Bounds()
+	width, height := bounds.Dx(), bounds.Dy()
+	if width <= 0 || height <= 0 {
+		return nil, false
+	}
+
+	scale := float64(thumbnailMaxDimension) / float64(max(width, height))
+	if scale >= 1 {
+		scale = 1
+	}
+	dstW := max(1, int(float64(width)*scale))
+	dstH := max(1, int(float64(height)*scale))
+
+	// Nearest-neighbor downscale: dependency-free and fast enough for small
+	// grid tiles.
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	for y := 0; y < dstH; y++ {
+		srcY := bounds.Min.Y + y*height/dstH
+		for x := 0; x < dstW; x++ {
+			srcX := bounds.Min.X + x*width/dstW
+			dst.Set(x, y, src.At(srcX, srcY))
+		}
+	}
+
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 80}); err != nil {
+		return nil, false
+	}
+	return buf.Bytes(), true
 }
 
 func parseFileID(w http.ResponseWriter, r *http.Request) (int, bool) {

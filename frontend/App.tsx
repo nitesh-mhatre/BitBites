@@ -4,13 +4,16 @@ import { NavigationContainer } from "@react-navigation/native";
 import * as ImagePicker from "expo-image-picker";
 import * as MediaLibrary from "expo-media-library";
 import { StatusBar } from "expo-status-bar";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  GestureResponderEvent,
   Image,
+  ImageSourcePropType,
   KeyboardAvoidingView,
   Modal,
+  PanResponder,
   Platform,
   Pressable,
   RefreshControl,
@@ -19,6 +22,7 @@ import {
   Switch,
   Text,
   TextInput,
+  useWindowDimensions,
   View
 } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
@@ -29,6 +33,7 @@ import {
   deleteFile,
   deleteUser,
   fileContentUrl,
+  fileThumbnailUrl,
   getBootstrapState,
   listFiles,
   listUsers,
@@ -351,9 +356,26 @@ function MainTabs({
 type LocalPhoto = {
   assetId: string;
   uri: string;
+  displayUri?: string;
   fileName: string;
   mimeType: string;
 };
+
+// readableLocalUri resolves a media-library asset to a URI the app can actually
+// open and display. getAssetsAsync returns ph:// (iOS) or file:// MediaStore
+// paths (Android) which Image cannot always read; getAssetInfoAsync's localUri
+// is the app-readable copy. Falls back to the asset's own uri on failure.
+async function readableLocalUri(assetId: string, fallback: string) {
+  try {
+    const info = await MediaLibrary.getAssetInfoAsync(assetId);
+    if (info.localUri) {
+      return info.localUri;
+    }
+  } catch {
+    // Fall back to the asset's own uri.
+  }
+  return fallback;
+}
 
 const MAX_LOCAL_PHOTOS = 500;
 
@@ -381,7 +403,24 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
   const [loading, setLoading] = useState(true);
   const [picking, setPicking] = useState(false);
   const [uploadingUri, setUploadingUri] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<{
+    done: number;
+    total: number;
+    currentBytes: number;
+  } | null>(null);
+  const [lastUpload, setLastUpload] = useState<{ name: string; size: number } | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
+  const [viewingIndex, setViewingIndex] = useState<number | null>(null);
+
+  // Briefly show a verified-bytes confirmation after an upload completes, so it
+  // is clear the photo really reached the server instead of just "disappearing".
+  useEffect(() => {
+    if (!lastUpload) {
+      return;
+    }
+    const timer = setTimeout(() => setLastUpload(null), 5000);
+    return () => clearTimeout(timer);
+  }, [lastUpload]);
 
   async function refresh() {
     const response = await listFiles(token);
@@ -411,12 +450,15 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
       after = page.endCursor;
     }
     setLocalPhotos(
-      assets.map((asset) => ({
-        assetId: asset.id,
-        uri: asset.uri,
-        fileName: asset.filename,
-        mimeType: mimeTypeForFile(asset.filename)
-      }))
+      await Promise.all(
+        assets.map(async (asset) => ({
+          assetId: asset.id,
+          uri: asset.uri,
+          displayUri: await readableLocalUri(asset.id, asset.uri),
+          fileName: asset.filename,
+          mimeType: mimeTypeForFile(asset.filename)
+        }))
+      )
     );
   }
 
@@ -445,18 +487,36 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
         quality: 1
       });
       if (!result.canceled && result.assets.length > 0) {
+        setUploadProgress({ done: 0, total: result.assets.length, currentBytes: 0 });
         let failed = 0;
+        let lastVerified: { name: string; size: number } | null = null;
         for (const photo of result.assets) {
+          setUploadProgress((prev) =>
+            prev ? { ...prev, currentBytes: photo.fileSize ?? 0 } : prev
+          );
           try {
-            await uploadFile(token, {
-              uri: photo.uri,
-              name: photo.fileName ?? `photo-${Date.now()}-${photo.uri.slice(-8)}.jpg`,
-              mimeType: photo.mimeType ?? "image/jpeg"
-            });
+            const created = await uploadFile(
+              token,
+              {
+                uri: photo.uri,
+                name: photo.fileName ?? `photo-${Date.now()}-${photo.uri.slice(-8)}.jpg`,
+                mimeType: photo.mimeType ?? "image/jpeg",
+                file: photo.file
+              },
+              photo.fileSize
+            );
+            // The server reports the exact byte count it stored, so the
+            // confirmation proves the photo data really transferred.
+            lastVerified = { name: created.file.name, size: created.file.size };
             setUploadedLocalUris((prev) => new Set(prev).add(photo.uri));
           } catch {
             failed += 1;
           }
+          setUploadProgress((prev) => (prev ? { ...prev, done: prev.done + 1 } : prev));
+        }
+        setUploadProgress(null);
+        if (lastVerified) {
+          setLastUpload(lastVerified);
         }
         await refresh();
         if (failed > 0) {
@@ -479,8 +539,11 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
   async function uploadLocalPhoto(photo: LocalPhoto) {
     setUploadingUri(photo.uri);
     try {
+      // Media library asset URIs are ph:// (iOS) or content:// (Android) and
+      // cannot be streamed by FormData — resolve a file:// copy first.
+      const uri = await uploadableUri(photo);
       await uploadFile(token, {
-        uri: photo.uri,
+        uri,
         name: photo.fileName,
         mimeType: photo.mimeType
       });
@@ -491,6 +554,16 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
     } finally {
       setUploadingUri(null);
     }
+  }
+
+  async function uploadableUri(photo: LocalPhoto) {
+    if (photo.displayUri) {
+      return photo.displayUri;
+    }
+    if (!photo.assetId) {
+      return photo.uri;
+    }
+    return readableLocalUri(photo.assetId, photo.uri);
   }
 
   function confirmDelete(file: BackedUpFile) {
@@ -520,6 +593,46 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
     return { uri, headers: { Authorization: `Bearer ${token}` } };
   }
 
+  function serverThumbSource(file: BackedUpFile) {
+    const uri = fileThumbnailUrl(file.id);
+    if (Platform.OS === "web") {
+      return { uri: `${uri}?token=${encodeURIComponent(token)}` };
+    }
+    return { uri, headers: { Authorization: `Bearer ${token}` } };
+  }
+
+  function openServerPhoto(file: BackedUpFile) {
+    const index = serverFiles.indexOf(file);
+    if (index >= 0) {
+      setViewingIndex(index);
+    }
+  }
+
+  function openLocalPhoto(photo: LocalPhoto) {
+    const index = localPending.indexOf(photo);
+    if (index >= 0) {
+      setViewingIndex(serverFiles.length + index);
+    }
+  }
+
+  function confirmDeleteFromViewer() {
+    const photo = viewingPhoto;
+    if (!photo || photo.kind !== "server") {
+      return;
+    }
+    Alert.alert("Delete photo", `Remove "${photo.file.name}" from the server?`, [
+      { text: "Cancel", style: "cancel" },
+      {
+        text: "Delete",
+        style: "destructive",
+        onPress: () => {
+          setViewingIndex(null);
+          removeFile(photo.file);
+        }
+      }
+    ]);
+  }
+
   const totalBytes = serverFiles.reduce((sum, file) => sum + file.size, 0);
   const quotaBytes = user.storageQuotaMB > 0 ? user.storageQuotaMB * 1024 * 1024 : 0;
   const usedFraction = quotaBytes > 0 ? Math.min(totalBytes / quotaBytes, 1) : 0;
@@ -528,6 +641,13 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
 
   const localPending = localPhotos.filter((photo) => !uploadedLocalUris.has(photo.uri));
   const totalPhotos = serverFiles.length + localPending.length;
+
+  const viewerPhotos: ViewerPhoto[] = [
+    ...serverFiles.map((file) => ({ kind: "server" as const, file })),
+    ...localPending.map((photo) => ({ kind: "local" as const, photo }))
+  ];
+  const viewingPhoto =
+    viewingIndex !== null ? viewerPhotos[viewingIndex] : undefined;
 
   return (
     <View style={styles.galleryRoot}>
@@ -557,7 +677,13 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
             <Text style={styles.photoCountText}>
               {uploadingUri !== null
                 ? "Uploading…"
-                : `${totalPhotos} ${totalPhotos === 1 ? "photo" : "photos"}`}
+                : uploadProgress
+                  ? `Uploading ${uploadProgress.done + 1}/${uploadProgress.total} · ${formatBytes(
+                      uploadProgress.currentBytes
+                    )}…`
+                  : lastUpload
+                    ? `✓ ${lastUpload.name} · ${formatBytes(lastUpload.size)} stored`
+                    : `${totalPhotos} ${totalPhotos === 1 ? "photo" : "photos"}`}
             </Text>
           </View>
         </View>
@@ -601,8 +727,12 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
           <>
             <View style={styles.photoGrid}>
               {serverFiles.map((file) => (
-                <View key={`server-${file.id}`} style={styles.photoCell}>
-                  <Image source={serverPhotoSource(file)} style={styles.photoThumb} />
+                <Pressable
+                  key={`server-${file.id}`}
+                  onPress={() => openServerPhoto(file)}
+                  style={({ pressed }) => [styles.photoCell, pressed && styles.pressed]}
+                >
+                  <PhotoThumb source={serverThumbSource(file)} />
                   <View style={styles.tileBadge}>
                     <Ionicons name="cloud-done" color="#ffffff" size={12} />
                   </View>
@@ -617,23 +747,26 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                       size={14}
                     />
                   </Pressable>
-                </View>
+                </Pressable>
               ))}
               {localPending.map((photo) => (
                 <Pressable
-                  disabled={uploadingUri === photo.uri}
                   key={`local-${photo.assetId}`}
-                  onPress={() => uploadLocalPhoto(photo)}
+                  onPress={() => openLocalPhoto(photo)}
                   style={({ pressed }) => [styles.photoCell, pressed && styles.pressed]}
                 >
-                  <Image source={{ uri: photo.uri }} style={styles.photoThumb} />
-                  <View style={styles.tileBadge}>
+                  <PhotoThumb source={{ uri: photo.displayUri ?? photo.uri }} />
+                  <Pressable
+                    disabled={uploadingUri === photo.uri}
+                    onPress={() => uploadLocalPhoto(photo)}
+                    style={({ pressed }) => [styles.tileBadge, pressed && styles.pressed]}
+                  >
                     {uploadingUri === photo.uri ? (
                       <ActivityIndicator color="#ffffff" size="small" />
                     ) : (
                       <Ionicons name="cloud-upload" color="#ffffff" size={12} />
                     )}
-                  </View>
+                  </Pressable>
                 </Pressable>
               ))}
             </View>
@@ -645,16 +778,27 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
       </ScrollView>
 
       <Pressable
-        disabled={picking || uploadingUri !== null}
+        disabled={picking || uploadingUri !== null || uploadProgress !== null}
         onPress={addPhotos}
         style={({ pressed }) => [
           styles.fab,
-          (picking || uploadingUri !== null) && styles.disabled,
+          (picking || uploadingUri !== null || uploadProgress !== null) && styles.disabled,
           pressed && styles.pressed
         ]}
       >
         <Ionicons name="add" color="#ffffff" size={30} />
       </Pressable>
+
+      {viewingIndex !== null && viewingPhoto ? (
+        <PhotoViewer
+          index={viewingIndex}
+          onClose={() => setViewingIndex(null)}
+          onDelete={confirmDeleteFromViewer}
+          onNavigate={(index) => setViewingIndex(index)}
+          photos={viewerPhotos}
+          token={token}
+        />
+      ) : null}
     </View>
   );
 }
@@ -670,6 +814,368 @@ function formatBytes(bytes: number) {
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}
+
+type ViewerPhoto =
+  | { kind: "server"; file: BackedUpFile }
+  | { kind: "local"; photo: LocalPhoto };
+
+const MAX_ZOOM = 4;
+
+function PhotoThumb({ source }: { source: ImageSourcePropType }) {
+  const [status, setStatus] = useState<"loading" | "loaded" | "error">("loading");
+
+  return (
+    <View style={styles.photoThumb}>
+      <Image
+        onError={() => setStatus("error")}
+        onLoad={() => setStatus("loaded")}
+        onLoadStart={() => setStatus("loading")}
+        source={source}
+        style={styles.photoThumbImage}
+      />
+      {status === "loading" ? (
+        <View style={styles.photoThumbOverlay}>
+          <ActivityIndicator color="#0f766e" size="small" />
+        </View>
+      ) : null}
+      {status === "error" ? (
+        <View style={styles.photoThumbOverlay}>
+          <Ionicons name="image-outline" color="#94a3b8" size={24} />
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+function clamp(value: number, min: number, max: number) {
+  return Math.min(max, Math.max(min, value));
+}
+
+function touchesDistance(event: GestureResponderEvent) {
+  const touches = event.nativeEvent.touches;
+  if (!touches || touches.length < 2) {
+    return 0;
+  }
+  const [first, second] = touches;
+  return Math.hypot(first.pageX - second.pageX, first.pageY - second.pageY);
+}
+
+function ZoomableImage({
+  source,
+  onTap,
+  fallbackHeaders
+}: {
+  source: ImageSourcePropType;
+  onTap: () => void;
+  fallbackHeaders?: Record<string, string>;
+}) {
+  const [scale, setScale] = useState(1);
+  const [translate, setTranslate] = useState({ x: 0, y: 0 });
+  const [status, setStatus] = useState<"loading" | "loaded" | "error">("loading");
+  const [dataUri, setDataUri] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+  const stateRef = useRef({ scale: 1, translate: { x: 0, y: 0 } });
+  const layoutRef = useRef({ width: 0, height: 0 });
+  const gestureRef = useRef({
+    startScale: 1,
+    startDistance: 0,
+    startTranslate: { x: 0, y: 0 }
+  });
+
+  // The native image loader can fail to authenticate or stream larger photos.
+  // As a fallback we fetch the bytes ourselves (the same request the upload
+  // uses, which is proven to work) and hand the image loader a data URI.
+  async function loadViaFetch() {
+    const uri =
+      typeof source === "object" && source !== null && !Array.isArray(source)
+        ? source.uri
+        : undefined;
+    if (typeof uri !== "string" || !/^https?:\/\//.test(uri)) {
+      setStatus("error");
+      return;
+    }
+    try {
+      const response = await fetch(uri, fallbackHeaders ? { headers: fallbackHeaders } : undefined);
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const blob = await response.blob();
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result as string);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(blob);
+      });
+      setDataUri(dataUrl);
+      setStatus("loaded");
+    } catch {
+      setStatus("error");
+    }
+  }
+
+  function handleLoadError() {
+    // Only fall back to a manual fetch once per reload; if the data URI itself
+    // fails there is nothing else to try.
+    if (dataUri !== null) {
+      setStatus("error");
+      return;
+    }
+    loadViaFetch();
+  }
+
+  function retry() {
+    setDataUri(null);
+    setStatus("loading");
+    setReloadKey((key) => key + 1);
+  }
+
+  const effectiveSource = dataUri ? { uri: dataUri } : source;
+
+  function setZoom(nextScale: number, nextTranslate: { x: number; y: number }) {
+    stateRef.current = { scale: nextScale, translate: nextTranslate };
+    setScale(nextScale);
+    setTranslate(nextTranslate);
+  }
+
+  function resetZoom() {
+    setZoom(1, { x: 0, y: 0 });
+  }
+
+  function clampTranslate(x: number, y: number, currentScale: number) {
+    const maxX = Math.max(0, ((currentScale - 1) * layoutRef.current.width) / 2);
+    const maxY = Math.max(0, ((currentScale - 1) * layoutRef.current.height) / 2);
+    return { x: clamp(x, -maxX, maxX), y: clamp(y, -maxY, maxY) };
+  }
+
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => false,
+        onMoveShouldSetPanResponder: (_event, gesture) => {
+          if (gesture.numberActiveTouches === 2) {
+            return true;
+          }
+          return gesture.numberActiveTouches === 1 && stateRef.current.scale > 1;
+        },
+        onPanResponderGrant: (event) => {
+          const base = gestureRef.current;
+          base.startScale = stateRef.current.scale;
+          base.startDistance = touchesDistance(event);
+          base.startTranslate = { ...stateRef.current.translate };
+        },
+        onPanResponderMove: (event, gesture) => {
+          const base = gestureRef.current;
+          if (gesture.numberActiveTouches >= 2) {
+            const dist = touchesDistance(event);
+            if (base.startDistance > 0 && dist > 0) {
+              const nextScale = clamp(
+                base.startScale * (dist / base.startDistance),
+                1,
+                MAX_ZOOM
+              );
+              const maxX = Math.max(0, ((nextScale - 1) * layoutRef.current.width) / 2);
+              const maxY = Math.max(0, ((nextScale - 1) * layoutRef.current.height) / 2);
+              setZoom(nextScale, {
+                x: clamp(base.startTranslate.x, -maxX, maxX),
+                y: clamp(base.startTranslate.y, -maxY, maxY)
+              });
+            }
+          } else if (stateRef.current.scale > 1) {
+            setZoom(
+              stateRef.current.scale,
+              clampTranslate(
+                base.startTranslate.x + gesture.dx,
+                base.startTranslate.y + gesture.dy,
+                stateRef.current.scale
+              )
+            );
+          }
+        },
+        onPanResponderRelease: () => {},
+        onPanResponderTerminate: () => {}
+      }),
+    []
+  );
+
+  function handleTap() {
+    if (stateRef.current.scale > 1) {
+      resetZoom();
+    } else {
+      onTap();
+    }
+  }
+
+  return (
+    <Pressable onPress={handleTap} style={styles.zoomArea}>
+      <View
+        {...panResponder.panHandlers}
+        onLayout={(event) => {
+          layoutRef.current = {
+            width: event.nativeEvent.layout.width,
+            height: event.nativeEvent.layout.height
+          };
+        }}
+        style={styles.zoomArea}
+      >
+        {status === "error" ? (
+          <View style={styles.viewerState}>
+            <Ionicons name="alert-circle-outline" color="#94a3b8" size={44} />
+            <Text style={styles.viewerStateText}>Couldn't load this image</Text>
+            <Pressable
+              onPress={retry}
+              style={({ pressed }) => [styles.viewerRetryButton, pressed && styles.pressed]}
+            >
+              <Text style={styles.viewerRetryText}>Try again</Text>
+            </Pressable>
+          </View>
+        ) : (
+          <>
+            <Image
+              key={reloadKey}
+              onError={handleLoadError}
+              onLoad={() => setStatus("loaded")}
+              onLoadStart={() => setStatus("loading")}
+              resizeMode="contain"
+              source={effectiveSource}
+              style={[
+                styles.viewerImage,
+                { opacity: status === "loaded" ? 1 : 0 },
+                {
+                  transform: [
+                    { translateX: translate.x },
+                    { translateY: translate.y },
+                    { scale }
+                  ]
+                }
+              ]}
+            />
+            {status === "loading" ? (
+              <View style={styles.viewerState}>
+                <ActivityIndicator color="#ffffff" size="large" />
+                <Text style={styles.viewerStateText}>Loading…</Text>
+              </View>
+            ) : null}
+          </>
+        )}
+      </View>
+    </Pressable>
+  );
+}
+
+function PhotoViewer({
+  photos,
+  index,
+  token,
+  onClose,
+  onNavigate,
+  onDelete
+}: {
+  photos: ViewerPhoto[];
+  index: number;
+  token: string;
+  onClose: () => void;
+  onNavigate: (index: number) => void;
+  onDelete: () => void;
+}) {
+  const { width, height } = useWindowDimensions();
+  const scrollRef = useRef<ScrollView>(null);
+  const photo = photos[index];
+
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ x: width * index, y: 0, animated: false });
+  }, [index, width]);
+
+  if (!photo) {
+    return null;
+  }
+
+  function sourceFor(item: ViewerPhoto): ImageSourcePropType {
+    if (item.kind === "server") {
+      const uri = fileContentUrl(item.file.id);
+      if (Platform.OS === "web") {
+        return { uri: `${uri}?token=${encodeURIComponent(token)}` };
+      }
+      return { uri, headers: { Authorization: `Bearer ${token}` } };
+    }
+    return { uri: item.photo.displayUri ?? item.photo.uri };
+  }
+
+  return (
+    <Modal animationType="fade" onRequestClose={onClose} transparent visible>
+      <View style={styles.viewerBackdrop}>
+        <ScrollView
+          contentOffset={{ x: width * index, y: 0 }}
+          horizontal
+          onMomentumScrollEnd={(event) => {
+            const page = Math.round(event.nativeEvent.contentOffset.x / width);
+            if (page !== index) {
+              onNavigate(clamp(page, 0, photos.length - 1));
+            }
+          }}
+          pagingEnabled
+          ref={scrollRef}
+          showsHorizontalScrollIndicator={false}
+          style={styles.viewerPager}
+        >
+          {photos.map((item, pageIndex) => (
+            <View key={pageIndex} style={[styles.viewerPage, { width, height }]}>
+              <ZoomableImage
+                fallbackHeaders={
+                  item.kind === "server" && Platform.OS !== "web"
+                    ? { Authorization: `Bearer ${token}` }
+                    : undefined
+                }
+                onTap={onClose}
+                source={sourceFor(item)}
+              />
+            </View>
+          ))}
+        </ScrollView>
+
+        <View style={styles.viewerHeader}>
+          <Text numberOfLines={1} style={styles.viewerTitle}>
+            {photo.kind === "server" ? photo.file.name : photo.photo.fileName}
+          </Text>
+          <View style={styles.viewerHeaderActions}>
+            {photo.kind === "server" ? (
+              <Pressable
+                onPress={onDelete}
+                style={({ pressed }) => [styles.viewerIconButton, pressed && styles.pressed]}
+              >
+                <Ionicons name="trash" color="#ffffff" size={20} />
+              </Pressable>
+            ) : null}
+            <Pressable
+              onPress={onClose}
+              style={({ pressed }) => [styles.viewerIconButton, pressed && styles.pressed]}
+            >
+              <Ionicons name="close" color="#ffffff" size={24} />
+            </Pressable>
+          </View>
+        </View>
+
+        <View style={styles.viewerFooter}>
+          <View style={styles.viewerFooterInfo}>
+            {photo.kind === "server" ? (
+              <>
+                <Text style={styles.viewerMeta}>{photo.file.contentType}</Text>
+                <Text style={styles.viewerMeta}>{formatBytes(photo.file.size)}</Text>
+                <Text style={styles.viewerMeta}>
+                  {new Date(photo.file.createdAt).toLocaleString()}
+                </Text>
+              </>
+            ) : (
+              <Text style={styles.viewerMeta}>{photo.photo.mimeType}</Text>
+            )}
+          </View>
+          <Text style={styles.viewerCounter}>
+            {index + 1} / {photos.length}
+          </Text>
+        </View>
+      </View>
+    </Modal>
+  );
 }
 
 function DocumentsScreen({ user }: { user: AuthUser }) {
@@ -1283,7 +1789,39 @@ const styles = StyleSheet.create({
     aspectRatio: 1,
     backgroundColor: "#e2e8f0",
     borderRadius: 8,
+    overflow: "hidden",
     width: "100%"
+  },
+  photoThumbImage: {
+    height: "100%",
+    width: "100%"
+  },
+  photoThumbOverlay: {
+    alignItems: "center",
+    ...StyleSheet.absoluteFillObject,
+    justifyContent: "center"
+  },
+  viewerState: {
+    alignItems: "center",
+    ...StyleSheet.absoluteFillObject,
+    gap: 12,
+    justifyContent: "center"
+  },
+  viewerStateText: {
+    color: "#94a3b8",
+    fontSize: 14
+  },
+  viewerRetryButton: {
+    backgroundColor: "rgba(255, 255, 255, 0.15)",
+    borderRadius: 20,
+    marginTop: 4,
+    paddingHorizontal: 20,
+    paddingVertical: 10
+  },
+  viewerRetryText: {
+    color: "#ffffff",
+    fontSize: 14,
+    fontWeight: "700"
   },
   tileBadge: {
     alignItems: "center",
@@ -1328,6 +1866,77 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.35,
     shadowRadius: 8,
     width: 60
+  },
+  viewerBackdrop: {
+    backgroundColor: "rgba(2, 6, 23, 0.96)",
+    flex: 1
+  },
+  viewerPager: {
+    flex: 1
+  },
+  viewerPage: {
+    alignItems: "center",
+    justifyContent: "center"
+  },
+  zoomArea: {
+    flex: 1,
+    height: "100%",
+    width: "100%"
+  },
+  viewerImage: {
+    height: "100%",
+    width: "100%"
+  },
+  viewerHeader: {
+    alignItems: "center",
+    flexDirection: "row",
+    justifyContent: "space-between",
+    left: 16,
+    position: "absolute",
+    right: 16,
+    top: 16
+  },
+  viewerTitle: {
+    color: "#ffffff",
+    flex: 1,
+    fontSize: 15,
+    fontWeight: "700",
+    marginRight: 12
+  },
+  viewerHeaderActions: {
+    flexDirection: "row",
+    gap: 10
+  },
+  viewerIconButton: {
+    alignItems: "center",
+    backgroundColor: "rgba(255, 255, 255, 0.15)",
+    borderRadius: 20,
+    height: 40,
+    justifyContent: "center",
+    width: 40
+  },
+  viewerFooter: {
+    alignItems: "center",
+    bottom: 16,
+    flexDirection: "row",
+    justifyContent: "space-between",
+    left: 16,
+    position: "absolute",
+    right: 16
+  },
+  viewerFooterInfo: {
+    flex: 1,
+    gap: 2
+  },
+  viewerMeta: {
+    color: "rgba(255, 255, 255, 0.75)",
+    fontSize: 12
+  },
+  viewerCounter: {
+    color: "#ffffff",
+    fontSize: 13,
+    fontWeight: "700",
+    marginLeft: 12
   },
   adminWrap: {
     flex: 1

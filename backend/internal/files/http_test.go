@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -172,6 +175,70 @@ func TestUsersCannotAccessEachOthersFiles(t *testing.T) {
 	}
 	if rr := doRequest(mux, "DELETE", fmt.Sprintf("/api/files/%d", created.ID), bobToken, ""); rr.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for cross-user delete, got %d", rr.Code)
+	}
+}
+
+func TestThumbnailEndpoint(t *testing.T) {
+	authStore, _, mux := newTestServer(t)
+	if _, err := authStore.Register("admin", "password123", nil); err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := authStore.Login("admin", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a 1000x600 PNG so the thumbnail must actually downscale.
+	img := image.NewRGBA(image.Rect(0, 0, 1000, 600))
+	for x := 0; x < 1000; x++ {
+		for y := 0; y < 600; y++ {
+			img.Set(x, y, color.RGBA{R: uint8(x % 256), G: uint8(y % 256), B: 128, A: 255})
+		}
+	}
+	var pngData bytes.Buffer
+	if err := png.Encode(&pngData, img); err != nil {
+		t.Fatal(err)
+	}
+
+	created := uploadFile(t, mux, token, "photo.png", pngData.String())
+
+	rr := doRequest(mux, "GET", fmt.Sprintf("/api/files/%d/thumbnail", created.ID), token, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	if ct := rr.Header().Get("Content-Type"); ct != "image/jpeg" {
+		t.Fatalf("expected image/jpeg, got %q", ct)
+	}
+	decoded, _, err := image.Decode(bytes.NewReader(rr.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("thumbnail is not a decodable image: %v", err)
+	}
+	if got := decoded.Bounds().Dx(); got != 400 {
+		t.Fatalf("expected thumbnail width 400, got %d", got)
+	}
+	if got := decoded.Bounds().Dy(); got != 240 {
+		t.Fatalf("expected thumbnail height 240, got %d", got)
+	}
+}
+
+func TestThumbnailFallsBackForNonImages(t *testing.T) {
+	authStore, _, mux := newTestServer(t)
+	if _, err := authStore.Register("admin", "password123", nil); err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := authStore.Login("admin", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	created := uploadFile(t, mux, token, "note.txt", "just text")
+
+	rr := doRequest(mux, "GET", fmt.Sprintf("/api/files/%d/thumbnail", created.ID), token, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 fallback, got %d", rr.Code)
+	}
+	if rr.Body.String() != "just text" {
+		t.Fatalf("expected original bytes fallback, got %q", rr.Body.String())
 	}
 }
 

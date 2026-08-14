@@ -1,3 +1,5 @@
+import { Platform } from "react-native";
+
 export type AuthUser = {
   id: number;
   username: string;
@@ -127,14 +129,29 @@ export async function listFiles(token: string) {
 
 export async function uploadFile(
   token: string,
-  file: { uri: string; name: string; mimeType: string }
+  file: { uri: string; name: string; mimeType: string; file?: File },
+  expectedSize?: number
 ) {
   const formData = new FormData();
-  formData.append("file", {
-    uri: file.uri,
-    name: file.name,
-    type: file.mimeType
-  } as unknown as Blob);
+  if (Platform.OS === "web") {
+    // On web, FormData cannot stream a {uri, name, type} object the way it can
+    // on native — the browser would stringify it and the server would store a
+    // few bytes of garbage instead of the photo. Append a real File/Blob.
+    const pickedFile = file.file;
+    if (pickedFile) {
+      formData.append("file", pickedFile, file.name);
+    } else {
+      const response = await fetch(file.uri);
+      const blob = await response.blob();
+      formData.append("file", new File([blob], file.name, { type: file.mimeType }));
+    }
+  } else {
+    formData.append("file", {
+      uri: file.uri,
+      name: file.name,
+      type: file.mimeType
+    } as unknown as Blob);
+  }
 
   const response = await fetch(`${API_URL}/api/files`, {
     method: "POST",
@@ -148,7 +165,21 @@ export async function uploadFile(
   if (!response.ok) {
     throw new Error(payload.error ?? "Upload failed");
   }
-  return payload as { file: BackedUpFile };
+
+  const created = payload as { file: BackedUpFile };
+  // Verify the bytes actually made it: the server stores exactly what was sent.
+  if (created.file.size <= 0) {
+    throw new Error(
+      "Upload failed: the server stored an empty file, so no photo data was transferred."
+    );
+  }
+  if (typeof expectedSize === "number" && expectedSize > 0 && created.file.size !== expectedSize) {
+    throw new Error(
+      `Upload verification failed: sent ${expectedSize} bytes but the server stored ${created.file.size}. ` +
+        "The photo may not have been transferred correctly."
+    );
+  }
+  return created;
 }
 
 export async function deleteFile(token: string, id: number) {
@@ -157,4 +188,8 @@ export async function deleteFile(token: string, id: number) {
 
 export function fileContentUrl(id: number) {
   return `${API_URL}/api/files/${id}/content`;
+}
+
+export function fileThumbnailUrl(id: number) {
+  return `${API_URL}/api/files/${id}/thumbnail`;
 }
