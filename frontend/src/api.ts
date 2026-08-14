@@ -36,6 +36,7 @@ export type BackedUpFile = {
   genre?: string | null;
   durationSeconds?: number | null;
   hasArtwork?: boolean;
+  favorite?: boolean;
 };
 
 export type Folder = {
@@ -286,6 +287,17 @@ export async function deleteFolder(token: string, id: number) {
   return request<void>(`/api/folders/${id}`, { method: "DELETE" }, token);
 }
 
+export async function renameFolder(token: string, id: number, name: string) {
+  return request<{ folder: Folder }>(
+    `/api/folders/${id}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ name })
+    },
+    token
+  );
+}
+
 export async function moveFile(token: string, id: number, folderId?: number | null) {
   return request<{ file: BackedUpFile }>(
     `/api/files/${id}`,
@@ -299,6 +311,28 @@ export async function moveFile(token: string, id: number, folderId?: number | nu
 
 export async function deleteFile(token: string, id: number) {
   return request<void>(`/api/files/${id}`, { method: "DELETE" }, token);
+}
+
+export async function renameFile(token: string, id: number, name: string) {
+  return request<{ file: BackedUpFile }>(
+    `/api/files/${id}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ name })
+    },
+    token
+  );
+}
+
+export async function setFavorite(token: string, id: number, favorite: boolean) {
+  return request<{ file: BackedUpFile }>(
+    `/api/files/${id}/favorite`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ favorite })
+    },
+    token
+  );
 }
 
 export async function listPlaylists(token: string) {

@@ -376,6 +376,38 @@ func RegisterRoutes(mux *http.ServeMux, store *Store, authStore *auth.Store) {
 		auth.WriteJSON(w, http.StatusCreated, map[string]any{"folder": folder})
 	})
 
+	mux.HandleFunc("PATCH /api/folders/{id}", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		id, ok := parseFileID(w, r)
+		if !ok {
+			return
+		}
+
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			auth.WriteError(w, http.StatusBadRequest, "invalid JSON request body")
+			return
+		}
+
+		folder, err := store.RenameFolder(user.ID, id, req.Name)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				auth.WriteError(w, http.StatusNotFound, "folder not found")
+				return
+			}
+			auth.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"folder": folder})
+	})
+
 	mux.HandleFunc("DELETE /api/folders/{id}", func(w http.ResponseWriter, r *http.Request) {
 		user, err := auth.UserFromRequest(r, authStore)
 		if err != nil {
@@ -411,21 +443,70 @@ func RegisterRoutes(mux *http.ServeMux, store *Store, authStore *auth.Store) {
 			return
 		}
 
+		// FolderID is a raw field so an explicit null (move to root) is
+		// distinguishable from an absent key.
 		var req struct {
-			FolderID *int `json:"folderId"`
+			Name     *string         `json:"name"`
+			FolderID json.RawMessage `json:"folderId"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			auth.WriteError(w, http.StatusBadRequest, "invalid JSON request body")
 			return
 		}
 
-		f, err := store.MoveFile(user.ID, id, req.FolderID)
+		var f File
+		switch {
+		case req.Name != nil:
+			f, err = store.RenameFile(user.ID, id, *req.Name)
+		case len(req.FolderID) > 0:
+			var folderID *int
+			if err := json.Unmarshal(req.FolderID, &folderID); err != nil {
+				auth.WriteError(w, http.StatusBadRequest, "invalid folderId")
+				return
+			}
+			f, err = store.MoveFile(user.ID, id, folderID)
+		default:
+			auth.WriteError(w, http.StatusBadRequest, "nothing to update")
+			return
+		}
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
 				auth.WriteError(w, http.StatusNotFound, "file not found")
 				return
 			}
 			auth.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"file": f})
+	})
+
+	mux.HandleFunc("PUT /api/files/{id}/favorite", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		id, ok := parseFileID(w, r)
+		if !ok {
+			return
+		}
+
+		var req struct {
+			Favorite bool `json:"favorite"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			auth.WriteError(w, http.StatusBadRequest, "invalid JSON request body")
+			return
+		}
+
+		f, err := store.SetFavorite(user.ID, id, req.Favorite)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				auth.WriteError(w, http.StatusNotFound, "file not found")
+				return
+			}
+			auth.WriteError(w, http.StatusInternalServerError, "could not update favorite")
 			return
 		}
 		auth.WriteJSON(w, http.StatusOK, map[string]any{"file": f})

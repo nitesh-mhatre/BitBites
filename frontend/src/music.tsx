@@ -1,12 +1,15 @@
 import { Ionicons } from "@expo/vector-icons";
 import { setAudioModeAsync, useAudioPlayer, useAudioPlayerStatus } from "expo-audio";
 import * as DocumentPicker from "expo-document-picker";
+import { File, Paths } from "expo-file-system";
+import * as Sharing from "expo-sharing";
 import { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
   Image,
   KeyboardAvoidingView,
+  Linking,
   Modal,
   PanResponder,
   Platform,
@@ -36,8 +39,10 @@ import {
   listFiles,
   listPlaylists,
   removePlaylistFile,
+  renameFile,
   renamePlaylist,
   reorderPlaylist,
+  setFavorite,
   uploadFile
 } from "./api";
 
@@ -152,6 +157,12 @@ function formatTime(seconds: number) {
 function formatDate(iso: string) {
   const date = new Date(iso);
   return isNaN(date.getTime()) ? "" : date.toLocaleDateString();
+}
+
+// sanitizeFileName keeps a downloaded song's name safe to use as a file name
+// on every platform.
+function sanitizeFileName(name: string) {
+  return name.replace(/[^a-zA-Z0-9._-]/g, "_");
 }
 
 function clamp(value: number, min: number, max: number) {
@@ -292,6 +303,9 @@ export function MusicScreen({ user, token }: { user: AuthUser; token: string }) 
   const [addTracksOpen, setAddTracksOpen] = useState(false);
   const [addToFile, setAddToFile] = useState<BackedUpFile | null>(null);
   const [reordering, setReordering] = useState(false);
+  const [renameTarget, setRenameTarget] = useState<BackedUpFile | null>(null);
+  const [renameName, setRenameName] = useState("");
+  const [renaming, setRenaming] = useState(false);
 
   // Play in silent mode / behind other apps when the platform allows it.
   useEffect(() => {
@@ -713,6 +727,89 @@ export function MusicScreen({ user, token }: { user: AuthUser; token: string }) 
     }
   }
 
+  async function toggleFavorite(file: BackedUpFile) {
+    try {
+      const result = await setFavorite(token, file.id, !file.favorite);
+      setFiles((prev) => prev.map((f) => (f.id === file.id ? result.file : f)));
+    } catch (error) {
+      Alert.alert(
+        "Could not update favorite",
+        error instanceof Error ? error.message : "Try again."
+      );
+    }
+  }
+
+  function openRename(file: BackedUpFile) {
+    setRenameTarget(file);
+    setRenameName(file.name);
+  }
+
+  async function saveRename() {
+    if (!renameTarget) {
+      return;
+    }
+    const name = renameName.trim();
+    if (!name) {
+      return;
+    }
+    setRenaming(true);
+    try {
+      await renameFile(token, renameTarget.id, name);
+      setRenameTarget(null);
+      await refresh();
+      if (openPlaylist) {
+        await loadPlaylistDetail(openPlaylist.playlist.id);
+      }
+    } catch (error) {
+      Alert.alert("Could not rename", error instanceof Error ? error.message : "Try again.");
+    } finally {
+      setRenaming(false);
+    }
+  }
+
+  // shareFile hands a song to the OS share sheet; downloadFile saves it to
+  // the device's documents folder. Both stream the verified server bytes.
+  async function shareFile(file: BackedUpFile) {
+    if (Platform.OS === "web") {
+      await Linking.openURL(`${fileContentUrl(file.id)}?token=${encodeURIComponent(token)}`);
+      return;
+    }
+    try {
+      const uri = await File.downloadFileAsync(
+        `${fileContentUrl(file.id)}?token=${encodeURIComponent(token)}`,
+        new File(Paths.cache, sanitizeFileName(file.name)),
+        { idempotent: true }
+      );
+      if (!(await Sharing.isAvailableAsync())) {
+        Alert.alert("No app available", "No app on this device can share this file.");
+        return;
+      }
+      await Sharing.shareAsync(uri.uri, {
+        mimeType: file.contentType,
+        dialogTitle: `Share ${file.name}`
+      });
+    } catch (error) {
+      Alert.alert("Could not share", error instanceof Error ? error.message : "Try again.");
+    }
+  }
+
+  async function downloadFile(file: BackedUpFile) {
+    if (Platform.OS === "web") {
+      await Linking.openURL(`${fileContentUrl(file.id)}?token=${encodeURIComponent(token)}`);
+      return;
+    }
+    try {
+      const download = await File.downloadFileAsync(
+        `${fileContentUrl(file.id)}?token=${encodeURIComponent(token)}`,
+        new File(Paths.document, sanitizeFileName(file.name)),
+        { idempotent: true }
+      );
+      Alert.alert("Downloaded", `Saved to ${download.uri}`);
+    } catch (error) {
+      Alert.alert("Could not download", error instanceof Error ? error.message : "Try again.");
+    }
+  }
+
   const candidatesForOpenPlaylist = openPlaylist
     ? files.filter((file) => !openPlaylist.tracks.some((track) => track.id === file.id))
     : [];
@@ -816,7 +913,11 @@ export function MusicScreen({ user, token }: { user: AuthUser; token: string }) 
             files={files}
             onAddToPlaylistPress={setAddToFile}
             onDelete={confirmDeleteFile}
+            onDownload={downloadFile}
             onPlayFile={(index) => playTrack(files, "All music", index)}
+            onRename={openRename}
+            onShare={shareFile}
+            onToggleFavorite={toggleFavorite}
             onUpload={addMusic}
             refreshControl={
               <RefreshControl onRefresh={handleRefresh} refreshing={refreshing} tintColor={ACCENT} />
@@ -971,6 +1072,50 @@ export function MusicScreen({ user, token }: { user: AuthUser; token: string }) 
               style={({ pressed }) => [styles.secondaryButton, pressed && styles.pressed]}
             >
               <Text style={styles.secondaryText}>Close</Text>
+            </Pressable>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Rename a music file. */}
+      <Modal
+        animationType="slide"
+        onRequestClose={() => setRenameTarget(null)}
+        transparent
+        visible={renameTarget !== null}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+          style={styles.modalOverlay}
+        >
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>Rename song</Text>
+            <TextInput
+              autoFocus
+              onChangeText={setRenameName}
+              onSubmitEditing={saveRename}
+              placeholder="New file name"
+              placeholderTextColor={FAINT}
+              returnKeyType="done"
+              style={styles.input}
+              value={renameName}
+            />
+            <Pressable
+              disabled={renaming || !renameName.trim()}
+              onPress={saveRename}
+              style={({ pressed }) => [
+                styles.primaryButton,
+                (renaming || !renameName.trim()) && styles.disabled,
+                pressed && styles.pressed
+              ]}
+            >
+              <Text style={styles.primaryText}>{renaming ? "Saving..." : "Save"}</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => setRenameTarget(null)}
+              style={({ pressed }) => [styles.secondaryButton, pressed && styles.pressed]}
+            >
+              <Text style={styles.secondaryText}>Cancel</Text>
             </Pressable>
           </View>
         </KeyboardAvoidingView>
@@ -1399,14 +1544,16 @@ function PlaylistsCard({
       <Text style={styles.cardMeta}>Tap a playlist to open it and play its tracks.</Text>
     </ScrollView>
   );
-}
-
-function FilesCard({
+}function FilesCard({
   currentTrackId,
   files,
   onAddToPlaylistPress,
   onDelete,
+  onDownload,
   onPlayFile,
+  onRename,
+  onShare,
+  onToggleFavorite,
   onUpload,
   refreshControl,
   uploading
@@ -1415,11 +1562,27 @@ function FilesCard({
   files: BackedUpFile[];
   onAddToPlaylistPress: (file: BackedUpFile) => void;
   onDelete: (file: BackedUpFile) => void;
+  onDownload: (file: BackedUpFile) => void;
   onPlayFile: (index: number) => void;
+  onRename: (file: BackedUpFile) => void;
+  onShare: (file: BackedUpFile) => void;
+  onToggleFavorite: (file: BackedUpFile) => void;
   onUpload: () => void;
   refreshControl: RefreshControlElement;
   uploading: boolean;
 }) {
+  const [searchQuery, setSearchQuery] = useState("");
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const query = searchQuery.trim().toLowerCase();
+  const visibleFiles = files.filter(
+    (file) =>
+      (query === "" ||
+        `${file.name} ${file.title ?? ""} ${file.artist ?? ""} ${file.album ?? ""}`
+          .toLowerCase()
+          .includes(query)) &&
+      (!favoritesOnly || file.favorite)
+  );
+
   return (
     <ScrollView
       contentContainerStyle={styles.cardContent}
@@ -1442,16 +1605,62 @@ function FilesCard({
         </Pressable>
       </View>
 
-      {files.length === 0 ? (
+      <View style={styles.searchRow}>
+        <View style={styles.searchBox}>
+          <Ionicons name="search" color={FAINT} size={16} />
+          <TextInput
+            autoCapitalize="none"
+            autoCorrect={false}
+            onChangeText={setSearchQuery}
+            placeholder="Search songs, artists, albums…"
+            placeholderTextColor={FAINT}
+            style={styles.searchInput}
+            value={searchQuery}
+          />
+          {searchQuery !== "" ? (
+            <Pressable onPress={() => setSearchQuery("")} style={styles.searchClear}>
+              <Ionicons name="close-circle" color={FAINT} size={16} />
+            </Pressable>
+          ) : null}
+        </View>
+        <View style={styles.filterChips}>
+          <Pressable
+            onPress={() => setFavoritesOnly(false)}
+            style={[styles.filterChip, !favoritesOnly && styles.filterChipActive]}
+          >
+            <Text style={[styles.filterChipText, !favoritesOnly && styles.filterChipTextActive]}>
+              All
+            </Text>
+          </Pressable>
+          <Pressable
+            onPress={() => setFavoritesOnly(true)}
+            style={[styles.filterChip, favoritesOnly && styles.filterChipActive]}
+          >
+            <Ionicons
+              color={favoritesOnly ? ACCENT : MUTED}
+              name="star"
+              size={12}
+            />
+            <Text style={[styles.filterChipText, favoritesOnly && styles.filterChipTextActive]}>
+              Favorites
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+
+      {visibleFiles.length === 0 ? (
         <View style={styles.statusPanel}>
-          <Text style={styles.panelTitle}>No music yet</Text>
+          <Text style={styles.panelTitle}>
+            {files.length === 0 ? "No music yet" : "No matches"}
+          </Text>
           <Text style={styles.panelBody}>
-            Tap “Upload” to back up songs from this device. They will stream from
-            the server so they stay safe even if the phone is lost.
+            {files.length === 0
+              ? "Tap “Upload” to back up songs from this device. They will stream from the server so they stay safe even if the phone is lost."
+              : "No songs match this search or filter."}
           </Text>
         </View>
       ) : (
-        files.map((file, index) => (
+        visibleFiles.map((file, index) => (
           <View key={file.id} style={styles.trackRow}>
             <Pressable
               onPress={() => onPlayFile(index)}
@@ -1467,26 +1676,54 @@ function FilesCard({
               onPress={() => onPlayFile(index)}
               style={({ pressed }) => [styles.userInfo, pressed && styles.pressed]}
             >
-            <Text numberOfLines={1} style={styles.trackName}>
-              {displayTitle(file)}
-            </Text>
-            <Text style={styles.trackMeta}>
-              {trackMetaLine(file) ? `${trackMetaLine(file)} · ` : ""}
-              {formatBytes(file.size)}
-              {formatDate(file.createdAt) ? ` · ${formatDate(file.createdAt)}` : ""}
-            </Text>
+              <Text numberOfLines={1} style={styles.trackName}>
+                {displayTitle(file)}
+              </Text>
+              <Text numberOfLines={1} style={styles.trackMeta}>
+                {trackMetaLine(file) ? `${trackMetaLine(file)} · ` : ""}
+                {formatBytes(file.size)}
+                {formatDate(file.createdAt) ? ` · ${formatDate(file.createdAt)}` : ""}
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => onToggleFavorite(file)}
+              style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
+            >
+              <Ionicons
+                color={file.favorite ? "#fbbf24" : FAINT}
+                name={file.favorite ? "star" : "star-outline"}
+                size={18}
+              />
+            </Pressable>
+            <Pressable
+              onPress={() => onRename(file)}
+              style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
+            >
+              <Ionicons color={FAINT} name="pencil" size={18} />
+            </Pressable>
+            <Pressable
+              onPress={() => onShare(file)}
+              style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
+            >
+              <Ionicons color={FAINT} name="share-outline" size={18} />
+            </Pressable>
+            <Pressable
+              onPress={() => onDownload(file)}
+              style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
+            >
+              <Ionicons color={FAINT} name="download-outline" size={18} />
             </Pressable>
             <Pressable
               onPress={() => onAddToPlaylistPress(file)}
               style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
             >
-              <Ionicons color={FAINT} name="list" size={22} />
+              <Ionicons color={FAINT} name="list" size={20} />
             </Pressable>
             <Pressable
               onPress={() => onDelete(file)}
               style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
             >
-              <Ionicons color="#dc2626" name="trash-outline" size={20} />
+              <Ionicons color="#dc2626" name="trash-outline" size={18} />
             </Pressable>
           </View>
         ))
@@ -1813,6 +2050,56 @@ const styles = StyleSheet.create({
   reorderButtons: {
     flexDirection: "row",
     alignItems: "center"
+  },
+  searchRow: {
+    gap: 10,
+    marginBottom: 12
+  },
+  searchBox: {
+    alignItems: "center",
+    backgroundColor: "#ffffff",
+    borderColor: BORDER,
+    borderRadius: 10,
+    borderWidth: 1,
+    flexDirection: "row",
+    gap: 8,
+    paddingHorizontal: 12
+  },
+  searchInput: {
+    color: "#0f172a",
+    flex: 1,
+    fontSize: 15,
+    paddingVertical: 10
+  },
+  searchClear: {
+    padding: 4
+  },
+  filterChips: {
+    flexDirection: "row",
+    gap: 8
+  },
+  filterChip: {
+    alignItems: "center",
+    backgroundColor: "#ffffff",
+    borderColor: BORDER,
+    borderRadius: 16,
+    borderWidth: 1,
+    flexDirection: "row",
+    gap: 5,
+    paddingHorizontal: 14,
+    paddingVertical: 6
+  },
+  filterChipActive: {
+    backgroundColor: "#e6f4f0",
+    borderColor: ACCENT
+  },
+  filterChipText: {
+    color: MUTED,
+    fontSize: 13,
+    fontWeight: "700"
+  },
+  filterChipTextActive: {
+    color: ACCENT
   },
   pickerName: {
     fontSize: 15,

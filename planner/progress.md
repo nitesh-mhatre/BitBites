@@ -2,8 +2,30 @@
 
 ## 2026-08-14
 
-Status: `In Progress`
+Status: `Done`
 
+- Implemented BB-022: media filtering fixes + six usability features.
+- Bug fix: the Gallery rendered every server file (including audio and
+  documents) as a photo tile — the grid, viewer, and counts now use only
+  `image/*` files (the full list still feeds the storage-used bar). Bug fix:
+  the Documents `isDocument` filter included `audio/*`, so music appeared in
+  the document lists — now excluded.
+- Migration v9 adds `files.favorite`. New routes: `PUT /api/files/{id}/favorite`,
+  extended `PATCH /api/files/{id}` for renaming (explicit-null detection via
+  `json.RawMessage`), and `PATCH /api/folders/{id}` for folder renames;
+  store methods `SetFavorite`/`RenameFile`/`RenameFolder` with user scoping
+  and collision handling. All covered by store + HTTP tests.
+- Frontend: type-to-filter search on the Gallery, Documents, and Music Files
+  cards (name + tag title/artist/album); favorites filter chips in each tab;
+  star toggles in the Gallery viewer, Documents detail, and Music; inline
+  rename modals (file in Documents + Music, folder in Documents); a Dashboard
+  storage breakdown (photos/documents/music sizes with counts); and
+  download/share from the Gallery viewer, Documents detail, and Music
+  player/Files via `expo-sharing` + `expo-file-system`.
+- Verified with `go test ./...`, `go vet`, `tsc --noEmit`, an iOS Metro
+  bundle export, and a live smoke test (register → upload WAV with a measured
+  duration → favorite → rename → list shows the new name, favorite flag, and
+  duration).
 - Implemented BB-021: embedded music metadata.
 - Audio uploads now have their embedded tags (ID3v1/v2, MP4, FLAC, OGG, …)
   extracted via `github.com/dhowden/tag`: migration v7 adds `title`/`artist`/

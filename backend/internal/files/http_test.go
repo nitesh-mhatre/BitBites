@@ -713,6 +713,67 @@ func TestPlaylistsAreUserScoped(t *testing.T) {
 	}
 }
 
+func TestFileRenameAndFavoriteRoutes(t *testing.T) {
+	authStore, _, mux := newTestServer(t)
+	if _, err := authStore.Register("admin", "password123", nil); err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := authStore.Login("admin", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f := uploadFile(t, mux, token, "old.txt", "data")
+
+	// Rename via PATCH name field; folder move still works via folderId.
+	rr := doRequest(mux, "PATCH", fmt.Sprintf("/api/files/%d", f.ID), token, `{"name":"new.txt"}`)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "new.txt") {
+		t.Fatalf("expected renamed file, got %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := doRequest(mux, "PATCH", fmt.Sprintf("/api/files/%d", f.ID), token, `{"name":" "}`); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for blank name, got %d", rr.Code)
+	}
+	if rr := doRequest(mux, "PATCH", fmt.Sprintf("/api/files/%d", f.ID), token, `{}`); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty patch, got %d", rr.Code)
+	}
+
+	// Favorite on, then off.
+	rr = doRequest(mux, "PUT", fmt.Sprintf("/api/files/%d/favorite", f.ID), token, `{"favorite":true}`)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"favorite":true`) {
+		t.Fatalf("expected favorited file, got %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := doRequest(mux, "PUT", fmt.Sprintf("/api/files/%d/favorite", f.ID), token, `{"favorite":false}`); rr.Code != http.StatusOK || strings.Contains(rr.Body.String(), `"favorite":true`) {
+		t.Fatalf("expected unfavorited file, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Folder rename.
+	rr = doRequest(mux, "POST", "/api/folders", token, `{"name":"Old Folder"}`)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", rr.Code)
+	}
+	var folderResp struct {
+		Folder Folder `json:"folder"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &folderResp); err != nil {
+		t.Fatal(err)
+	}
+	rr = doRequest(mux, "PATCH", fmt.Sprintf("/api/folders/%d", folderResp.Folder.ID), token, `{"name":"New Folder"}`)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "New Folder") {
+		t.Fatalf("expected renamed folder, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Unknown and foreign ids are 404.
+	if rr := doRequest(mux, "PATCH", "/api/files/9999", token, `{"name":"x"}`); rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", rr.Code)
+	}
+	if rr := doRequest(mux, "PUT", "/api/files/9999/favorite", token, `{"favorite":true}`); rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", rr.Code)
+	}
+	if rr := doRequest(mux, "PATCH", "/api/folders/9999", token, `{"name":"x"}`); rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", rr.Code)
+	}
+}
+
 func TestUploadRejectsMissingFileField(t *testing.T) {
 	authStore, _, mux := newTestServer(t)
 	if _, err := authStore.Register("admin", "password123", nil); err != nil {

@@ -570,6 +570,70 @@ func TestDeleteUserDataClearsPlaylists(t *testing.T) {
 	}
 }
 
+func TestRenameAndFavorite(t *testing.T) {
+	store := newTestStore(t)
+
+	f, err := store.Create(1, "old.txt", "text/plain", 0, strings.NewReader("data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder, err := store.CreateFolder(1, "Old Folder", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	renamed, err := store.RenameFile(1, f.ID, "new.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if renamed.Name != "new.txt" {
+		t.Fatalf("expected renamed file, got %+v", renamed)
+	}
+	if _, err := store.RenameFile(1, f.ID, "  "); err == nil {
+		t.Fatal("expected error for blank file name")
+	}
+
+	reFolder, err := store.RenameFolder(1, folder.ID, "New Folder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reFolder.Name != "New Folder" {
+		t.Fatalf("expected renamed folder, got %+v", reFolder)
+	}
+	if _, err := store.RenameFolder(1, folder.ID, "  "); err == nil {
+		t.Fatal("expected error for blank folder name")
+	}
+
+	fav, err := store.SetFavorite(1, f.ID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fav.Favorite {
+		t.Fatal("expected file favorited")
+	}
+	unfav, err := store.SetFavorite(1, f.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unfav.Favorite {
+		t.Fatal("expected file unfavorited")
+	}
+
+	// Cross-user and unknown ids are rejected everywhere.
+	if _, err := store.RenameFile(2, f.ID, "x.txt"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound renaming foreign file, got %v", err)
+	}
+	if _, err := store.RenameFolder(2, folder.ID, "x"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound renaming foreign folder, got %v", err)
+	}
+	if _, err := store.SetFavorite(2, f.ID, true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound favoriting foreign file, got %v", err)
+	}
+	if _, err := store.SetFavorite(1, 9999, true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unknown file, got %v", err)
+	}
+}
+
 func TestCreateRejectsOversizedFile(t *testing.T) {
 	store := newTestStore(t)
 	old := MaxUploadBytes

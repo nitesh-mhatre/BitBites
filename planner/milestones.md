@@ -57,3 +57,6 @@ Status: `Done`
 - [x] Add music upload and streaming playback (player, playlists, file manager).
 - [x] Add streaming endpoint with range support.
 - [x] Read embedded music metadata (artist/album/artwork).
+- [x] Usefulness pass: search everywhere, favorites/starred, rename files &
+      folders, dashboard storage breakdown, download to device, and share
+      from any tab; gallery/documents no longer show the wrong file types.

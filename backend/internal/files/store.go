@@ -64,7 +64,8 @@ type Drive struct {
 // (nil = the user's root). Title/Artist/Album/Genre are the embedded audio
 // tags (nil = none found); DurationSeconds is the parsed track length (nil
 // when it could not be determined); HasArtwork reports whether embedded cover
-// art was extracted and is served by the artwork endpoint.
+// art was extracted and is served by the artwork endpoint. Favorite marks a
+// file the user starred for quick access.
 type File struct {
 	ID              int       `json:"id"`
 	UserID          int       `json:"userId"`
@@ -81,6 +82,7 @@ type File struct {
 	Genre           *string   `json:"genre"`
 	DurationSeconds *int      `json:"durationSeconds"`
 	HasArtwork      bool      `json:"hasArtwork"`
+	Favorite        bool      `json:"favorite"`
 }
 
 // Folder is a user-created container for organizing uploaded documents.
@@ -184,6 +186,8 @@ var migrations = []string{
 	// seconds (NULL when the container could not be measured, e.g. M4A).
 	`ALTER TABLE files ADD COLUMN genre TEXT;
 	ALTER TABLE files ADD COLUMN duration_seconds INTEGER;`,
+	// v9: favorites — a user can star any file for quick access.
+	`ALTER TABLE files ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;`,
 }
 
 // Store persists uploaded file metadata in SQLite and their bytes under the
@@ -572,7 +576,7 @@ func (s *Store) Create(userID int, name, contentType string, quotaMB int, src io
 // ListByUser returns the user's files, newest first.
 func (s *Store) ListByUser(userID int) ([]File, error) {
 	rows, err := s.db.Query(
-		"SELECT id, user_id, name, content_type, size, sha256, drive_id, folder_id, created_at, title, artist, album, has_artwork, genre, duration_seconds FROM files WHERE user_id = ? ORDER BY id DESC",
+		"SELECT id, user_id, name, content_type, size, sha256, drive_id, folder_id, created_at, title, artist, album, has_artwork, genre, duration_seconds, favorite FROM files WHERE user_id = ? ORDER BY id DESC",
 		userID,
 	)
 	if err != nil {
@@ -594,7 +598,7 @@ func (s *Store) ListByUser(userID int) ([]File, error) {
 // Get returns metadata for one of the user's files.
 func (s *Store) Get(userID, id int) (File, error) {
 	return s.fileFromQuery(
-		"SELECT id, user_id, name, content_type, size, sha256, drive_id, folder_id, created_at, title, artist, album, has_artwork, genre, duration_seconds FROM files WHERE id = ? AND user_id = ?",
+		"SELECT id, user_id, name, content_type, size, sha256, drive_id, folder_id, created_at, title, artist, album, has_artwork, genre, duration_seconds, favorite FROM files WHERE id = ? AND user_id = ?",
 		id, userID,
 	)
 }
@@ -966,7 +970,7 @@ func (s *Store) PlaylistTracks(userID, playlistID int) ([]PlaylistTrack, error) 
 		return nil, err
 	}
 	rows, err := s.db.Query(
-		`SELECT f.id, f.user_id, f.name, f.content_type, f.size, f.sha256, f.drive_id, f.folder_id, f.created_at, f.title, f.artist, f.album, f.has_artwork, f.genre, f.duration_seconds, pf.position
+		`SELECT f.id, f.user_id, f.name, f.content_type, f.size, f.sha256, f.drive_id, f.folder_id, f.created_at, f.title, f.artist, f.album, f.has_artwork, f.genre, f.duration_seconds, f.favorite, pf.position
 		 FROM playlist_files pf JOIN files f ON f.id = pf.file_id
 		 WHERE pf.playlist_id = ? AND f.user_id = ?
 		 ORDER BY pf.position`,
@@ -1131,6 +1135,77 @@ func (s *Store) renumberPlaylist(userID, playlistID int) error {
 		}
 	}
 	return nil
+}
+
+// SetFavorite marks a file as a favorite (or not). Returns ErrNotFound when
+// the file does not belong to the user or does not exist.
+func (s *Store) SetFavorite(userID, id int, favorite bool) (File, error) {
+	res, err := s.db.Exec(
+		"UPDATE files SET favorite = ? WHERE id = ? AND user_id = ?",
+		boolInt(favorite), id, userID,
+	)
+	if err != nil {
+		return File{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return File{}, err
+	}
+	if n == 0 {
+		return File{}, ErrNotFound
+	}
+	return s.Get(userID, id)
+}
+
+// RenameFile updates a file's display name. Returns ErrNotFound when the file
+// does not belong to the user or does not exist.
+func (s *Store) RenameFile(userID, id int, name string) (File, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return File{}, errors.New("file name is required")
+	}
+	res, err := s.db.Exec(
+		"UPDATE files SET name = ? WHERE id = ? AND user_id = ?",
+		name, id, userID,
+	)
+	if err != nil {
+		return File{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return File{}, err
+	}
+	if n == 0 {
+		return File{}, ErrNotFound
+	}
+	return s.Get(userID, id)
+}
+
+// RenameFolder updates a folder's name. Returns ErrNotFound when the folder
+// does not belong to the user or does not exist.
+func (s *Store) RenameFolder(userID, id int, name string) (Folder, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return Folder{}, errors.New("folder name is required")
+	}
+	res, err := s.db.Exec(
+		"UPDATE folders SET name = ? WHERE id = ? AND user_id = ?",
+		name, id, userID,
+	)
+	if err != nil {
+		return Folder{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return Folder{}, err
+	}
+	if n == 0 {
+		return Folder{}, ErrNotFound
+	}
+	return s.folderFromQuery(
+		"SELECT id, user_id, parent_id, name FROM folders WHERE id = ? AND user_id = ?",
+		id, userID,
+	)
 }
 
 func (s *Store) folderFromQuery(query string, args ...any) (Folder, error) {
@@ -1332,11 +1407,11 @@ func scanFile(row rowScanner) (File, error) {
 	var f File
 	var folderID sql.NullInt64
 	var createdAt string
-	var hasArtwork int
+	var hasArtwork, favorite int
 	err := row.Scan(
 		&f.ID, &f.UserID, &f.Name, &f.ContentType, &f.Size, &f.SHA256, &f.DriveID,
 		&folderID, &createdAt, &f.Title, &f.Artist, &f.Album, &hasArtwork,
-		&f.Genre, &f.DurationSeconds,
+		&f.Genre, &f.DurationSeconds, &favorite,
 	)
 	if err != nil {
 		return File{}, err
@@ -1346,6 +1421,7 @@ func scanFile(row rowScanner) (File, error) {
 		f.FolderID = &value
 	}
 	f.HasArtwork = hasArtwork != 0
+	f.Favorite = favorite != 0
 	parsed, err := time.Parse(time.RFC3339Nano, createdAt)
 	if err != nil {
 		return File{}, fmt.Errorf("parse created_at: %w", err)
@@ -1358,6 +1434,14 @@ func formatTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339Nano)
 }
 
+// boolInt converts a boolean to the 0/1 integer SQLite stores.
+func boolInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
+}
+
 // scanPlaylistTrack reads one playlist track row: the file columns (with the
 // nullable folder_id) followed by the track's position.
 type playlistRowScanner interface {
@@ -1368,11 +1452,11 @@ func scanPlaylistTrack(row playlistRowScanner) (PlaylistTrack, error) {
 	var track PlaylistTrack
 	var folderID sql.NullInt64
 	var createdAt string
-	var hasArtwork int
+	var hasArtwork, favorite int
 	err := row.Scan(
 		&track.ID, &track.UserID, &track.Name, &track.ContentType, &track.Size, &track.SHA256,
 		&track.DriveID, &folderID, &createdAt, &track.Title, &track.Artist, &track.Album,
-		&hasArtwork, &track.Genre, &track.DurationSeconds, &track.Position,
+		&hasArtwork, &track.Genre, &track.DurationSeconds, &favorite, &track.Position,
 	)
 	if err != nil {
 		return PlaylistTrack{}, err
@@ -1382,6 +1466,7 @@ func scanPlaylistTrack(row playlistRowScanner) (PlaylistTrack, error) {
 		track.FolderID = &value
 	}
 	track.HasArtwork = hasArtwork != 0
+	track.Favorite = favorite != 0
 	parsed, err := time.Parse(time.RFC3339Nano, createdAt)
 	if err != nil {
 		return PlaylistTrack{}, fmt.Errorf("parse created_at: %w", err)

@@ -58,8 +58,11 @@ import {
   me,
   moveFile,
   register,
+  renameFile,
+  renameFolder,
   resetUserData,
   setDriveMode,
+  setFavorite,
   updateUser,
   uploadFile
 } from "./src/api";
@@ -78,6 +81,39 @@ import {
 } from "./src/sync";
 
 type Mode = "loading" | "register" | "login" | "main";
+
+type TypeStat = {
+  key: string;
+  label: string;
+  icon: React.ComponentProps<typeof Ionicons>["name"];
+  color: string;
+  count: number;
+  bytes: number;
+};
+
+// fileTypeStats buckets backed-up files into Photos / Music / Documents so
+// the dashboard can show where the storage actually went.
+function fileTypeStats(files: BackedUpFile[]) {
+  const buckets: { key: string; label: string; icon: TypeStat["icon"]; color: string }[] = [
+    { key: "image", label: "Photos", icon: "images", color: "#0f766e" },
+    { key: "audio", label: "Music", icon: "musical-notes", color: "#d97706" },
+    { key: "other", label: "Documents", icon: "document-text", color: "#64748b" }
+  ];
+  return buckets.map((bucket) => {
+    const list = files.filter((file) =>
+      bucket.key === "image"
+        ? file.contentType.startsWith("image/")
+        : bucket.key === "audio"
+          ? file.contentType.startsWith("audio/")
+          : !file.contentType.startsWith("image/") && !file.contentType.startsWith("audio/")
+    );
+    return {
+      ...bucket,
+      count: list.length,
+      bytes: list.reduce((sum, file) => sum + file.size, 0)
+    };
+  });
+}
 
 export default function App() {
   const [mode, setMode] = useState<Mode>("loading");
@@ -270,6 +306,7 @@ function DashboardScreen({
   const [drivesLoading, setDrivesLoading] = useState(true);
   const [storageUsed, setStorageUsed] = useState(0);
   const [fileCount, setFileCount] = useState(0);
+  const [allFiles, setAllFiles] = useState<BackedUpFile[]>([]);
   const [jobs, setJobs] = useState<BackupJob[]>([]);
   const [jobsLoading, setJobsLoading] = useState(true);
   const [creating, setCreating] = useState(false);
@@ -284,6 +321,7 @@ function DashboardScreen({
         }
         setDrives(driveResult);
         const files = filesResult.files ?? [];
+        setAllFiles(files);
         setStorageUsed(files.reduce((sum, file) => sum + file.size, 0));
         setFileCount(files.length);
         setJobs(backupsResult.jobs ?? []);
@@ -380,6 +418,7 @@ function DashboardScreen({
   const usedFraction = quotaBytes > 0 ? Math.min(storageUsed / quotaBytes, 1) : 0;
   const percentUsed = Math.round(usedFraction * 100);
   const nearFull = quotaBytes > 0 && usedFraction >= 0.9;
+  const typeStats = fileTypeStats(allFiles);
 
   return (
     <View style={styles.galleryRoot}>
@@ -396,6 +435,7 @@ function DashboardScreen({
                 ]);
                 setDrives(driveResult);
                 const files = filesResult.files ?? [];
+                setAllFiles(files);
                 setStorageUsed(files.reduce((sum, file) => sum + file.size, 0));
                 setFileCount(files.length);
                 setJobs(backupsResult.jobs ?? []);
@@ -506,6 +546,33 @@ function DashboardScreen({
             : "Storage drives unknown"}{" "}
           · {fileCount} backed-up {fileCount === 1 ? "file" : "files"}
         </Text>
+      </View>
+
+      <View style={styles.statusPanel}>
+        <Text style={styles.panelTitle}>Storage by type</Text>
+        {typeStats.map((stat) => (
+          <View key={stat.key} style={styles.typeStatRow}>
+            <Ionicons color={stat.color} name={stat.icon} size={18} />
+            <Text style={styles.typeStatLabel}>{stat.label}</Text>
+            <Text style={styles.typeStatCount}>
+              {stat.count} {stat.count === 1 ? "file" : "files"}
+            </Text>
+            <View style={styles.typeStatBar}>
+              <View
+                style={[
+                  styles.typeStatFill,
+                  {
+                    backgroundColor: stat.color,
+                    width: `${
+                      storageUsed > 0 ? Math.max((stat.bytes / storageUsed) * 100, stat.bytes > 0 ? 2 : 0) : 0
+                    }%`
+                  }
+                ]}
+              />
+            </View>
+            <Text style={styles.typeStatBytes}>{formatBytes(stat.bytes)}</Text>
+          </View>
+        ))}
       </View>
 
       <View style={styles.statusPanel}>
@@ -865,6 +932,12 @@ async function collectLocalPhotos(): Promise<LocalPhoto[]> {
   );
 }
 
+// isImage distinguishes photos from every other backed-up file type, so the
+// gallery never shows documents or audio as image tiles.
+function isImage(file: BackedUpFile) {
+  return file.contentType.startsWith("image/");
+}
+
 function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
   const [serverFiles, setServerFiles] = useState<BackedUpFile[]>([]);
   const [localPhotos, setLocalPhotos] = useState<LocalPhoto[]>([]);
@@ -891,6 +964,8 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
   const [lastUpload, setLastUpload] = useState<{ name: string; size: number } | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
   const [viewingIndex, setViewingIndex] = useState<number | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
 
   // Briefly show a verified-bytes confirmation after an upload completes, so it
   // is clear the photo really reached the server instead of just "disappearing".
@@ -1024,6 +1099,18 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
     }
   }
 
+  async function toggleFavorite(file: BackedUpFile) {
+    try {
+      const result = await setFavorite(token, file.id, !file.favorite);
+      setServerFiles((prev) => prev.map((f) => (f.id === file.id ? result.file : f)));
+    } catch (error) {
+      Alert.alert(
+        "Could not update favorite",
+        error instanceof Error ? error.message : "Try again."
+      );
+    }
+  }
+
   // Auth for <Image> is carried in the URL (?token=) on every platform: the
   // native image loader cannot always attach custom Authorization headers, but
   // the backend accepts the token query parameter for content and thumbnails.
@@ -1033,16 +1120,16 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
   }
 
   function openServerPhoto(file: BackedUpFile) {
-    const index = serverFiles.indexOf(file);
+    const index = visibleServerPhotos.indexOf(file);
     if (index >= 0) {
       setViewingIndex(index);
     }
   }
 
   function openLocalPhoto(photo: LocalPhoto) {
-    const index = localPending.indexOf(photo);
+    const index = visibleLocalPhotos.indexOf(photo);
     if (index >= 0) {
-      setViewingIndex(serverFiles.length + index);
+      setViewingIndex(visibleServerPhotos.length + index);
     }
   }
 
@@ -1070,12 +1157,24 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
   const percentUsed = Math.round(usedFraction * 100);
   const nearFull = quotaBytes > 0 && usedFraction >= 0.9;
 
+  // Only images belong in the photo grid and viewer; the full file list above
+  // still feeds the storage-used bar. Search + the Favorites filter narrow
+  // what is shown and what the viewer navigates through.
+  const serverPhotos = serverFiles.filter(isImage);
   const localPending = localPhotos.filter((photo) => !uploadedLocalUris.has(photo.uri));
-  const totalPhotos = serverFiles.length + localPending.length;
+  const query = searchQuery.trim().toLowerCase();
+  const matchesPhoto = (file: BackedUpFile) =>
+    (query === "" || `${file.name} ${file.title ?? ""}`.toLowerCase().includes(query)) &&
+    (!favoritesOnly || file.favorite);
+  const visibleServerPhotos = serverPhotos.filter(matchesPhoto);
+  const visibleLocalPhotos = localPending.filter(
+    (photo) => query === "" || photo.fileName.toLowerCase().includes(query)
+  );
+  const totalPhotos = visibleServerPhotos.length + visibleLocalPhotos.length;
 
   const viewerPhotos: ViewerPhoto[] = [
-    ...serverFiles.map((file) => ({ kind: "server" as const, file })),
-    ...localPending.map((photo) => ({ kind: "local" as const, photo }))
+    ...visibleServerPhotos.map((file) => ({ kind: "server" as const, file })),
+    ...visibleLocalPhotos.map((photo) => ({ kind: "local" as const, photo }))
   ];
   const viewingPhoto =
     viewingIndex !== null ? viewerPhotos[viewingIndex] : undefined;
@@ -1142,28 +1241,84 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
           </Text>
         </View>
 
+        <View style={styles.searchRow}>
+          <View style={styles.searchBox}>
+            <Ionicons name="search" color="#94a3b8" size={16} />
+            <TextInput
+              autoCapitalize="none"
+              autoCorrect={false}
+              onChangeText={setSearchQuery}
+              placeholder="Search photos…"
+              placeholderTextColor="#94a3b8"
+              style={styles.searchInput}
+              value={searchQuery}
+            />
+            {searchQuery !== "" ? (
+              <Pressable onPress={() => setSearchQuery("")} style={styles.searchClear}>
+                <Ionicons name="close-circle" color="#94a3b8" size={16} />
+              </Pressable>
+            ) : null}
+          </View>
+          <View style={styles.filterChips}>
+            <Pressable
+              onPress={() => setFavoritesOnly(false)}
+              style={[styles.filterChip, !favoritesOnly && styles.filterChipActive]}
+            >
+              <Text style={[styles.filterChipText, !favoritesOnly && styles.filterChipTextActive]}>
+                All
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => setFavoritesOnly(true)}
+              style={[styles.filterChip, favoritesOnly && styles.filterChipActive]}
+            >
+              <Ionicons
+                color={favoritesOnly ? "#0f766e" : "#64748b"}
+                name="star"
+                size={12}
+              />
+              <Text style={[styles.filterChipText, favoritesOnly && styles.filterChipTextActive]}>
+                Favorites
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+
         {loading ? (
           <View style={styles.galleryState}>
             <ActivityIndicator color="#0f766e" />
           </View>
         ) : totalPhotos === 0 ? (
           <View style={styles.statusPanel}>
-            <Text style={styles.panelTitle}>No photos yet</Text>
+            <Text style={styles.panelTitle}>
+              {searchQuery !== "" || favoritesOnly ? "No matches" : "No photos yet"}
+            </Text>
             <Text style={styles.panelBody}>
-              Photos from this device and backed-up photos will appear here. Tap the + button to
-              add photos.
+              {searchQuery !== "" || favoritesOnly
+                ? "No backed-up photos match this search or filter."
+                : "Photos from this device and backed-up photos will appear here. Tap the + button to add photos."}
             </Text>
           </View>
         ) : (
           <>
             <View style={styles.photoGrid}>
-              {serverFiles.map((file) => (
+              {visibleServerPhotos.map((file) => (
                 <Pressable
                   key={`server-${file.id}`}
                   onPress={() => openServerPhoto(file)}
                   style={({ pressed }) => [styles.photoCell, pressed && styles.pressed]}
                 >
                   <PhotoThumb source={serverThumbSource(file)} />
+                  <Pressable
+                    onPress={() => toggleFavorite(file)}
+                    style={({ pressed }) => [styles.favBadge, pressed && styles.pressed]}
+                  >
+                    <Ionicons
+                      color={file.favorite ? "#fbbf24" : "#ffffff"}
+                      name={file.favorite ? "star" : "star-outline"}
+                      size={14}
+                    />
+                  </Pressable>
                   <View style={styles.tileBadge}>
                     <Ionicons name="cloud-done" color="#ffffff" size={12} />
                   </View>
@@ -1180,7 +1335,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                   </Pressable>
                 </Pressable>
               ))}
-              {localPending.map((photo) => (
+              {visibleLocalPhotos.map((photo) => (
                 <Pressable
                   key={`local-${photo.assetId}`}
                   onPress={() => openLocalPhoto(photo)}
@@ -1202,7 +1357,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
               ))}
             </View>
             <Text style={styles.galleryMeta}>
-              {serverFiles.length} backed up · {localPending.length} on this phone
+              {visibleServerPhotos.length} backed up · {visibleLocalPhotos.length} on this phone
             </Text>
           </>
         )}
@@ -1551,6 +1706,67 @@ function PhotoViewer({
     return { uri: item.photo.displayUri ?? item.photo.uri };
   }
 
+  // downloadServerPhoto fetches a backed-up photo into the app cache so it can
+  // be shared or saved to the photo library. Returns null on failure.
+  async function downloadServerPhoto(file: BackedUpFile) {
+    const url = `${fileContentUrl(file.id)}?token=${encodeURIComponent(token)}`;
+    try {
+      const download = await File.downloadFileAsync(
+        url,
+        new File(Paths.cache, sanitizeFileName(file.name)),
+        { idempotent: true }
+      );
+      return download.uri;
+    } catch {
+      return null;
+    }
+  }
+
+  async function sharePhoto() {
+    if (photo.kind !== "server") {
+      return;
+    }
+    if (Platform.OS === "web") {
+      await Linking.openURL(`${fileContentUrl(photo.file.id)}?token=${encodeURIComponent(token)}`);
+      return;
+    }
+    const uri = await downloadServerPhoto(photo.file);
+    if (!uri) {
+      Alert.alert("Could not share photo", "Downloading the photo failed.");
+      return;
+    }
+    if (!(await Sharing.isAvailableAsync())) {
+      Alert.alert("No app available", "No app on this device can share this file.");
+      return;
+    }
+    await Sharing.shareAsync(uri, {
+      mimeType: photo.file.contentType,
+      dialogTitle: `Share ${photo.file.name}`
+    });
+  }
+
+  async function saveToPhotos() {
+    if (photo.kind !== "server") {
+      return;
+    }
+    if (Platform.OS === "web") {
+      await Linking.openURL(`${fileContentUrl(photo.file.id)}?token=${encodeURIComponent(token)}`);
+      return;
+    }
+    const uri = await downloadServerPhoto(photo.file);
+    if (!uri) {
+      Alert.alert("Could not save photo", "Downloading the photo failed.");
+      return;
+    }
+    const permission = await MediaLibrary.requestPermissionsAsync(true, ["photo"]);
+    if (!permission.granted) {
+      Alert.alert("Permission denied", "Allow photo library access to save photos.");
+      return;
+    }
+    await MediaLibrary.saveToLibraryAsync(uri);
+    Alert.alert("Saved", `"${photo.file.name}" was saved to your photo library.`);
+  }
+
   return (
     <Modal animationType="fade" onRequestClose={onClose} transparent visible>
       <View style={styles.viewerBackdrop}>
@@ -1581,12 +1797,26 @@ function PhotoViewer({
           </Text>
           <View style={styles.viewerHeaderActions}>
             {photo.kind === "server" ? (
-              <Pressable
-                onPress={onDelete}
-                style={({ pressed }) => [styles.viewerIconButton, pressed && styles.pressed]}
-              >
-                <Ionicons name="trash" color="#ffffff" size={20} />
-              </Pressable>
+              <>
+                <Pressable
+                  onPress={sharePhoto}
+                  style={({ pressed }) => [styles.viewerIconButton, pressed && styles.pressed]}
+                >
+                  <Ionicons name="share-outline" color="#ffffff" size={20} />
+                </Pressable>
+                <Pressable
+                  onPress={saveToPhotos}
+                  style={({ pressed }) => [styles.viewerIconButton, pressed && styles.pressed]}
+                >
+                  <Ionicons name="download-outline" color="#ffffff" size={20} />
+                </Pressable>
+                <Pressable
+                  onPress={onDelete}
+                  style={({ pressed }) => [styles.viewerIconButton, pressed && styles.pressed]}
+                >
+                  <Ionicons name="trash" color="#ffffff" size={20} />
+                </Pressable>
+              </>
             ) : null}
             <Pressable
               onPress={onClose}
@@ -1650,6 +1880,16 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
   const [folderModal, setFolderModal] = useState(false);
   const [folderName, setFolderName] = useState("");
   const [creatingFolder, setCreatingFolder] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [downloadingId, setDownloadingId] = useState<number | null>(null);
+  const [renameTarget, setRenameTarget] = useState<
+    | { kind: "file"; file: BackedUpFile }
+    | { kind: "folder"; folder: Folder }
+    | null
+  >(null);
+  const [renameName, setRenameName] = useState("");
+  const [renaming, setRenaming] = useState(false);
   // stack of {id, name} for the folders the user has drilled into; empty = root.
   const [stack, setStack] = useState<{ id: number; name: string }[]>([]);
 
@@ -1671,14 +1911,22 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
   }, [token]);
 
   const currentFolderId = stack.length > 0 ? stack[stack.length - 1].id : null;
-  const isDocument = (file: BackedUpFile) => !file.contentType.startsWith("image/");
+  // Documents are everything that is neither a photo nor music, so the
+  // Documents tab never shows audio files.
+  const isDocument = (file: BackedUpFile) =>
+    !file.contentType.startsWith("image/") && !file.contentType.startsWith("audio/");
+  const query = searchQuery.trim().toLowerCase();
+  // Search + the Favorites filter apply to the current folder and to recents.
+  const matchesDocument = (file: BackedUpFile) =>
+    (query === "" || `${file.name} ${file.title ?? ""}`.toLowerCase().includes(query)) &&
+    (!favoritesOnly || file.favorite);
   // listFiles is newest-first, so the most recent documents come straight off the top.
-  const recentDocuments = files.filter(isDocument).slice(0, 10);
+  const recentDocuments = files.filter((file) => isDocument(file) && matchesDocument(file)).slice(0, 10);
   const childFolders = folders.filter(
     (folder) => (folder.parentId ?? null) === currentFolderId
   );
   const folderDocuments = files.filter(
-    (file) => isDocument(file) && (file.folderId ?? null) === currentFolderId
+    (file) => isDocument(file) && (file.folderId ?? null) === currentFolderId && matchesDocument(file)
   );
 
   function enterFolder(folder: Folder) {
@@ -1833,6 +2081,74 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
     }
   }
 
+  async function toggleFavorite(file: BackedUpFile) {
+    try {
+      const result = await setFavorite(token, file.id, !file.favorite);
+      setFiles((prev) => prev.map((f) => (f.id === file.id ? result.file : f)));
+    } catch (error) {
+      Alert.alert(
+        "Could not update favorite",
+        error instanceof Error ? error.message : "Try again."
+      );
+    }
+  }
+
+  async function downloadDocument(file: BackedUpFile) {
+    setDownloadingId(file.id);
+    try {
+      const url = `${fileContentUrl(file.id)}?token=${encodeURIComponent(token)}`;
+      if (Platform.OS === "web") {
+        await Linking.openURL(url);
+        return;
+      }
+      const download = await File.downloadFileAsync(
+        url,
+        new File(Paths.document, sanitizeFileName(file.name)),
+        { idempotent: true }
+      );
+      Alert.alert("Downloaded", `Saved to ${download.uri}`);
+    } catch (error) {
+      Alert.alert(
+        "Could not download document",
+        error instanceof Error ? error.message : "Try again."
+      );
+    } finally {
+      setDownloadingId(null);
+    }
+  }
+
+  function startRename(
+    target: { kind: "file"; file: BackedUpFile } | { kind: "folder"; folder: Folder }
+  ) {
+    setRenameTarget(target);
+    setRenameName(target.kind === "file" ? target.file.name : target.folder.name);
+  }
+
+  async function saveRename() {
+    const target = renameTarget;
+    const name = renameName.trim();
+    if (!target || !name) {
+      return;
+    }
+    setRenaming(true);
+    try {
+      if (target.kind === "file") {
+        await renameFile(token, target.file.id, name);
+      } else {
+        await renameFolder(token, target.folder.id, name);
+      }
+      setRenameTarget(null);
+      await refresh();
+    } catch (error) {
+      Alert.alert(
+        "Could not rename",
+        error instanceof Error ? error.message : "Try again."
+      );
+    } finally {
+      setRenaming(false);
+    }
+  }
+
   function renderDocumentRow(file: BackedUpFile) {
     return (
       <View key={file.id} style={styles.docRow}>
@@ -1847,6 +2163,16 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
               {new Date(file.createdAt).toLocaleDateString()} · {formatBytes(file.size)}
             </Text>
           </View>
+          <Pressable
+            onPress={() => toggleFavorite(file)}
+            style={({ pressed }) => [styles.rowIconButton, pressed && styles.pressed]}
+          >
+            <Ionicons
+              color={file.favorite ? "#fbbf24" : "#94a3b8"}
+              name={file.favorite ? "star" : "star-outline"}
+              size={18}
+            />
+          </Pressable>
         </Pressable>
         <View style={styles.docActions}>
           <Pressable
@@ -1858,6 +2184,23 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
               <ActivityIndicator color="#0f766e" size="small" />
             ) : (
               <Text style={styles.editText}>Open</Text>
+            )}
+          </Pressable>
+          <Pressable
+            onPress={() => startRename({ kind: "file", file })}
+            style={({ pressed }) => [styles.iconTextButton, pressed && styles.pressed]}
+          >
+            <Text style={styles.editText}>Rename</Text>
+          </Pressable>
+          <Pressable
+            disabled={downloadingId === file.id}
+            onPress={() => downloadDocument(file)}
+            style={({ pressed }) => [styles.iconTextButton, pressed && styles.pressed]}
+          >
+            {downloadingId === file.id ? (
+              <ActivityIndicator color="#0f766e" size="small" />
+            ) : (
+              <Ionicons name="download-outline" color="#0f766e" size={18} />
             )}
           </Pressable>
           <Pressable
@@ -1924,6 +2267,49 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
           </View>
         </View>
 
+        <View style={styles.searchRow}>
+          <View style={styles.searchBox}>
+            <Ionicons name="search" color="#94a3b8" size={16} />
+            <TextInput
+              autoCapitalize="none"
+              autoCorrect={false}
+              onChangeText={setSearchQuery}
+              placeholder="Search documents…"
+              placeholderTextColor="#94a3b8"
+              style={styles.searchInput}
+              value={searchQuery}
+            />
+            {searchQuery !== "" ? (
+              <Pressable onPress={() => setSearchQuery("")} style={styles.searchClear}>
+                <Ionicons name="close-circle" color="#94a3b8" size={16} />
+              </Pressable>
+            ) : null}
+          </View>
+          <View style={styles.filterChips}>
+            <Pressable
+              onPress={() => setFavoritesOnly(false)}
+              style={[styles.filterChip, !favoritesOnly && styles.filterChipActive]}
+            >
+              <Text style={[styles.filterChipText, !favoritesOnly && styles.filterChipTextActive]}>
+                All
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => setFavoritesOnly(true)}
+              style={[styles.filterChip, favoritesOnly && styles.filterChipActive]}
+            >
+              <Ionicons
+                color={favoritesOnly ? "#0f766e" : "#64748b"}
+                name="star"
+                size={12}
+              />
+              <Text style={[styles.filterChipText, favoritesOnly && styles.filterChipTextActive]}>
+                Favorites
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+
         <View style={styles.statusPanel}>
           <Text style={styles.panelTitle}>
             Folders · {stack.length > 0 ? stack[stack.length - 1].name : "Root"}
@@ -1958,6 +2344,12 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
                       <Text numberOfLines={1} style={styles.userName}>{folder.name}</Text>
                       <Text style={styles.userRole}>Folder</Text>
                     </View>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => startRename({ kind: "folder", folder })}
+                    style={({ pressed }) => [styles.iconTextButton, pressed && styles.pressed]}
+                  >
+                    <Text style={styles.editText}>Rename</Text>
                   </Pressable>
                   <Pressable
                     disabled={deletingId === folder.id}
@@ -2037,6 +2429,60 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
                 <Text style={styles.primaryText}>
                   {creatingFolder ? "Creating..." : "Create Folder"}
                 </Text>
+              </Pressable>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      <Modal
+        animationType="slide"
+        onRequestClose={() => setRenameTarget(null)}
+        transparent
+        visible={renameTarget !== null}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+          style={styles.modalOverlay}
+        >
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>
+              Rename {renameTarget?.kind === "folder" ? "folder" : "document"}
+            </Text>
+            <Text style={styles.label}>New name</Text>
+            <TextInput
+              autoFocus
+              onChangeText={setRenameName}
+              onSubmitEditing={saveRename}
+              placeholder="New name"
+              placeholderTextColor="#94a3b8"
+              style={styles.input}
+              value={renameName}
+            />
+            <View style={styles.modalActions}>
+              <Pressable
+                disabled={renaming}
+                onPress={() => setRenameTarget(null)}
+                style={({ pressed }) => [
+                  styles.secondaryButton,
+                  styles.modalSecondary,
+                  pressed && styles.pressed,
+                  renaming && styles.disabled
+                ]}
+              >
+                <Text style={styles.secondaryText}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                disabled={renaming || !renameName.trim()}
+                onPress={saveRename}
+                style={({ pressed }) => [
+                  styles.primaryButton,
+                  styles.modalPrimary,
+                  pressed && styles.pressed,
+                  (renaming || !renameName.trim()) && styles.disabled
+                ]}
+              >
+                <Text style={styles.primaryText}>{renaming ? "Saving..." : "Save"}</Text>
               </Pressable>
             </View>
           </View>
@@ -2858,6 +3304,101 @@ const styles = StyleSheet.create({
     top: 6,
     width: 24
   },
+  favBadge: {
+    alignItems: "center",
+    backgroundColor: "rgba(15, 23, 42, 0.65)",
+    borderRadius: 12,
+    bottom: 6,
+    height: 24,
+    justifyContent: "center",
+    position: "absolute",
+    right: 6,
+    width: 24
+  },
+  searchRow: {
+    gap: 10,
+    marginBottom: 12
+  },
+  searchBox: {
+    alignItems: "center",
+    backgroundColor: "#ffffff",
+    borderColor: "#d9e2dc",
+    borderRadius: 10,
+    borderWidth: 1,
+    flexDirection: "row",
+    gap: 8,
+    paddingHorizontal: 12
+  },
+  searchInput: {
+    color: "#0f172a",
+    flex: 1,
+    fontSize: 15,
+    paddingVertical: 10
+  },
+  searchClear: {
+    padding: 4
+  },
+  filterChips: {
+    flexDirection: "row",
+    gap: 8
+  },
+  filterChip: {
+    alignItems: "center",
+    backgroundColor: "#ffffff",
+    borderColor: "#d9e2dc",
+    borderRadius: 16,
+    borderWidth: 1,
+    flexDirection: "row",
+    gap: 5,
+    paddingHorizontal: 14,
+    paddingVertical: 6
+  },
+  filterChipActive: {
+    backgroundColor: "#e6f4f0",
+    borderColor: "#0f766e"
+  },
+  filterChipText: {
+    color: "#64748b",
+    fontSize: 13,
+    fontWeight: "700"
+  },
+  filterChipTextActive: {
+    color: "#0f766e"
+  },
+  typeStatRow: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 8,
+    marginTop: 10
+  },
+  typeStatLabel: {
+    color: "#0f172a",
+    fontSize: 14,
+    fontWeight: "600",
+    width: 84
+  },
+  typeStatCount: {
+    color: "#64748b",
+    fontSize: 12,
+    width: 60
+  },
+  typeStatBar: {
+    backgroundColor: "#e6efe9",
+    borderRadius: 4,
+    flex: 1,
+    height: 8,
+    overflow: "hidden"
+  },
+  typeStatFill: {
+    borderRadius: 4,
+    height: 8
+  },
+  typeStatBytes: {
+    color: "#64748b",
+    fontSize: 12,
+    minWidth: 56,
+    textAlign: "right"
+  },
   trashBadge: {
     alignItems: "center",
     backgroundColor: "rgba(15, 23, 42, 0.65)",
@@ -3272,6 +3813,15 @@ const styles = StyleSheet.create({
     alignItems: "center",
     flexDirection: "row",
     gap: 8
+  },
+  rowIconButton: {
+    padding: 4
+  },
+  iconTextButton: {
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 6,
+    paddingVertical: 8
   },
   roleBadgeText: {
     color: "#ffffff",
