@@ -1,5 +1,14 @@
 # Progress Log
 
+## 2026-08-14
+
+Status: `In Progress`
+
+- Implemented BB-007: backup job queue.
+- Backend: new `internal/backup` package (SQLite metadata in `data/backups.db`). Job statuses (queued/running/completed/failed) and item statuses (pending/processing/completed/failed) with per-item error messages. Endpoints `POST /api/backups` (enqueue with item list) and `GET /api/backups` / `GET /api/backups/{id}` (job list with progress counts + detail with items), all bearer-token scoped to the requesting user.
+- Worker: placeholder loop claims one queued job at a time and walks items sequentially (low concurrency for the Pi), marking each item completed; a `ProcessItem` hook is where real backup logic plugs in later. On startup, in-flight jobs/items are reset to queued/pending so interrupted backups resume, and completed items are skipped.
+- Verified with `go test ./...`, `go vet`, and a live server smoke test of the enqueue → progress → completed flow.
+
 ## 2026-08-13
 
 Status: `In Progress`
