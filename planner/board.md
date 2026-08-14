@@ -44,3 +44,4 @@
 - [BB-020 Music Player, Playlists & File Manager](tasks/BB-020-music-player.md)
 - [BB-021 Embedded Music Metadata](tasks/BB-021-music-metadata.md)
 - [BB-022 Media Filtering Fixes + Search, Favorites, Rename, Storage, Download, Share](tasks/BB-022-search-favorites-rename.md)
+- [BB-023 Gallery Albums (Collections card)](tasks/BB-023-gallery-albums.md)

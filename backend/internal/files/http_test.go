@@ -664,6 +664,90 @@ func TestPlaylistReorderRoute(t *testing.T) {
 	}
 }
 
+func TestAlbumRoutes(t *testing.T) {
+	authStore, _, mux := newTestServer(t)
+	if _, err := authStore.Register("admin", "password123", nil); err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := authStore.Login("admin", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	photo := uploadFile(t, mux, token, "a.jpg", "photo-bytes")
+
+	// Create, list, rename.
+	if rr := doRequest(mux, "POST", "/api/albums", token, `{"name":""}`); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for blank name, got %d", rr.Code)
+	}
+	rr := doRequest(mux, "POST", "/api/albums", token, `{"name":"Holiday"}`)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var created struct {
+		Album Album `json:"album"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+
+	rr = doRequest(mux, "GET", "/api/albums", token, "")
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "Holiday") {
+		t.Fatalf("expected album in list, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	rr = doRequest(mux, "PATCH", fmt.Sprintf("/api/albums/%d", created.Album.ID), token, `{"name":"Beach"}`)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "Beach") {
+		t.Fatalf("expected renamed album, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Add a photo, confirm it shows up in the detail, then remove it.
+	if rr := doRequest(mux, "POST", fmt.Sprintf("/api/albums/%d/photos", created.Album.ID), token, fmt.Sprintf(`{"fileId":%d}`, photo.ID)); rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 adding photo, got %d: %s", rr.Code, rr.Body.String())
+	}
+	rr = doRequest(mux, "GET", fmt.Sprintf("/api/albums/%d", created.Album.ID), token, "")
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "a.jpg") {
+		t.Fatalf("expected photo in detail, got %d %s", rr.Code, rr.Body.String())
+	}
+	var detail struct {
+		Album  Album        `json:"album"`
+		Photos []AlbumPhoto `json:"photos"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.Album.PhotoCount != 1 || len(detail.Photos) != 1 || detail.Photos[0].Position != 1 {
+		t.Fatalf("unexpected detail: %+v", detail)
+	}
+
+	if rr := doRequest(mux, "DELETE", fmt.Sprintf("/api/albums/%d/photos/%d", created.Album.ID, photo.ID), token, ""); rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 removing photo, got %d", rr.Code)
+	}
+	rr = doRequest(mux, "GET", fmt.Sprintf("/api/albums/%d", created.Album.ID), token, "")
+	if rr.Code != http.StatusOK || strings.Contains(rr.Body.String(), "a.jpg") {
+		t.Fatalf("expected photo removed, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Adding a missing file is rejected, and unknown albums are 404s.
+	if rr := doRequest(mux, "POST", fmt.Sprintf("/api/albums/%d/photos", created.Album.ID), token, `{"fileId":9999}`); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 adding missing file, got %d", rr.Code)
+	}
+	if rr := doRequest(mux, "GET", "/api/albums/9999", token, ""); rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", rr.Code)
+	}
+	if rr := doRequest(mux, "DELETE", "/api/albums/9999", token, ""); rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 deleting unknown album, got %d", rr.Code)
+	}
+
+	// Delete the album.
+	if rr := doRequest(mux, "DELETE", fmt.Sprintf("/api/albums/%d", created.Album.ID), token, ""); rr.Code != http.StatusNoContent {
+		t.Fatalf("expected 204, got %d", rr.Code)
+	}
+	if rr := doRequest(mux, "GET", "/api/albums", token, ""); rr.Code != http.StatusOK || strings.Contains(rr.Body.String(), "Beach") {
+		t.Fatalf("expected album gone, got %d %s", rr.Code, rr.Body.String())
+	}
+}
+
 func TestPlaylistsAreUserScoped(t *testing.T) {
 	authStore, _, mux := newTestServer(t)
 	if _, err := authStore.Register("admin", "password123", nil); err != nil {

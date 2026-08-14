@@ -68,6 +68,24 @@ export type PlaylistDetail = {
   tracks: PlaylistTrack[];
 };
 
+export type Album = {
+  id: number;
+  userId: number;
+  name: string;
+  photoCount: number;
+  coverFileId: number;
+  createdAt: string;
+};
+
+export type AlbumPhoto = BackedUpFile & {
+  position: number;
+};
+
+export type AlbumDetail = {
+  album: Album;
+  photos: AlbumPhoto[];
+};
+
 export type Drive = {
   id: number;
   path: string;
@@ -393,6 +411,55 @@ export async function reorderPlaylist(token: string, playlistId: number, fileIds
     },
     token
   );
+}
+
+export async function listAlbums(token: string) {
+  return request<{ albums: Album[] }>("/api/albums", {}, token);
+}
+
+export async function createAlbum(token: string, name: string) {
+  return request<{ album: Album }>(
+    "/api/albums",
+    {
+      method: "POST",
+      body: JSON.stringify({ name })
+    },
+    token
+  );
+}
+
+export async function getAlbum(token: string, id: number) {
+  return request<AlbumDetail>(`/api/albums/${id}`, {}, token);
+}
+
+export async function renameAlbum(token: string, id: number, name: string) {
+  return request<{ album: Album }>(
+    `/api/albums/${id}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ name })
+    },
+    token
+  );
+}
+
+export async function deleteAlbum(token: string, id: number) {
+  return request<void>(`/api/albums/${id}`, { method: "DELETE" }, token);
+}
+
+export async function addAlbumPhoto(token: string, albumId: number, fileId: number) {
+  return request<AlbumDetail>(
+    `/api/albums/${albumId}/photos`,
+    {
+      method: "POST",
+      body: JSON.stringify({ fileId })
+    },
+    token
+  );
+}
+
+export async function removeAlbumPhoto(token: string, albumId: number, fileId: number) {
+  return request<AlbumDetail>(`/api/albums/${albumId}/photos/${fileId}`, { method: "DELETE" }, token);
 }
 
 export async function getDrives(token: string) {

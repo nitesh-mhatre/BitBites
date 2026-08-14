@@ -32,12 +32,18 @@ import {
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 
 import {
+  addAlbumPhoto,
+  Album,
+  AlbumDetail,
+  AlbumPhoto,
   AuthUser,
   BackedUpFile,
   BackupJob,
   BackupJobWithItems,
+  createAlbum,
   createBackup,
   createFolder,
+  deleteAlbum,
   deleteFile,
   deleteFolder,
   deleteUser,
@@ -45,10 +51,12 @@ import {
   fileContentUrl,
   fileThumbnailUrl,
   Folder,
+  getAlbum,
   getBackup,
   getBootstrapState,
   getDrives,
   getFileHash,
+  listAlbums,
   listBackups,
   listFiles,
   listFolders,
@@ -58,6 +66,8 @@ import {
   me,
   moveFile,
   register,
+  removeAlbumPhoto,
+  renameAlbum,
   renameFile,
   renameFolder,
   resetUserData,
@@ -964,8 +974,26 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
   const [lastUpload, setLastUpload] = useState<{ name: string; size: number } | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
   const [viewingIndex, setViewingIndex] = useState<number | null>(null);
+  const [viewingAlbumId, setViewingAlbumId] = useState<number | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [favoritesOnly, setFavoritesOnly] = useState(false);
+
+  // Collections (albums) state: the album list, the open album detail, the
+  // create/rename modal, and the add-photos picker.
+  const [albums, setAlbums] = useState<Album[]>([]);
+  const [openAlbum, setOpenAlbum] = useState<AlbumDetail | null>(null);
+  const [albumModal, setAlbumModal] = useState<
+    { mode: "create" } | { mode: "rename"; album: Album } | null
+  >(null);
+  const [albumName, setAlbumName] = useState("");
+  const [albumBusy, setAlbumBusy] = useState(false);
+  const [addPhotosOpen, setAddPhotosOpen] = useState(false);
+  const [pickerSelected, setPickerSelected] = useState<Set<number>>(new Set());
+
+  // The two side-swappable cards: Photos and Collections.
+  const [cardIndex, setCardIndex] = useState(0);
+  const cardsRef = useRef<ScrollView>(null);
+  const { width } = useWindowDimensions();
 
   // Briefly show a verified-bytes confirmation after an upload completes, so it
   // is clear the photo really reached the server instead of just "disappearing".
@@ -978,8 +1006,12 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
   }, [lastUpload]);
 
   async function refresh() {
-    const response = await listFiles(token);
-    setServerFiles(response.files ?? []);
+    const [filesResponse, albumsResponse] = await Promise.all([
+      listFiles(token),
+      listAlbums(token)
+    ]);
+    setServerFiles(filesResponse.files ?? []);
+    setAlbums(albumsResponse.albums ?? []);
   }
 
   async function loadLocalPhotos() {
@@ -1092,6 +1124,10 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
     try {
       await deleteFile(token, file.id);
       await refresh();
+      // A deleted photo also leaves every album that contained it.
+      if (openAlbum) {
+        setOpenAlbum(await getAlbum(token, openAlbum.album.id));
+      }
     } catch (error) {
       Alert.alert("Could not delete photo", error instanceof Error ? error.message : "Try again.");
     } finally {
@@ -1103,11 +1139,162 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
     try {
       const result = await setFavorite(token, file.id, !file.favorite);
       setServerFiles((prev) => prev.map((f) => (f.id === file.id ? result.file : f)));
+      if (openAlbum) {
+        setOpenAlbum((prev) =>
+          prev
+            ? {
+                ...prev,
+                photos: prev.photos.map((p) => (p.id === file.id ? { ...p, favorite: result.file.favorite } : p))
+              }
+            : prev
+        );
+      }
     } catch (error) {
       Alert.alert(
         "Could not update favorite",
         error instanceof Error ? error.message : "Try again."
       );
+    }
+  }
+
+  // --- Collections (albums) -------------------------------------------
+
+  function goToCard(index: number) {
+    setCardIndex(index);
+    cardsRef.current?.scrollTo({ x: width * index, y: 0, animated: true });
+  }
+
+  function albumCoverSource(album: Album) {
+    if (album.coverFileId === 0) {
+      return null;
+    }
+    return serverThumbSource({ id: album.coverFileId } as BackedUpFile);
+  }
+
+  async function openAlbumDetail(album: Album) {
+    try {
+      const detail = await getAlbum(token, album.id);
+      setOpenAlbum(detail);
+    } catch (error) {
+      Alert.alert("Could not open album", error instanceof Error ? error.message : "Try again.");
+    }
+  }
+
+  function openCreateAlbum() {
+    setAlbumName("");
+    setAlbumModal({ mode: "create" });
+  }
+
+  function openRenameAlbum(album: Album) {
+    setAlbumName(album.name);
+    setAlbumModal({ mode: "rename", album });
+  }
+
+  async function saveAlbum() {
+    const modal = albumModal;
+    if (!modal) {
+      return;
+    }
+    const name = albumName.trim();
+    if (name === "") {
+      Alert.alert("Name required", "Give the album a name.");
+      return;
+    }
+    setAlbumBusy(true);
+    try {
+      if (modal.mode === "create") {
+        const created = await createAlbum(token, name);
+        await refresh();
+        // Open the new album straight away so photos can be added.
+        setAlbumModal(null);
+        await openAlbumDetail(created.album);
+      } else {
+        await renameAlbum(token, modal.album.id, name);
+        await refresh();
+        if (openAlbum && openAlbum.album.id === modal.album.id) {
+          setOpenAlbum({ ...openAlbum, album: { ...openAlbum.album, name } });
+        }
+        setAlbumModal(null);
+      }
+    } catch (error) {
+      Alert.alert("Could not save album", error instanceof Error ? error.message : "Try again.");
+    } finally {
+      setAlbumBusy(false);
+    }
+  }
+
+  function confirmDeleteAlbum(album: Album) {
+    Alert.alert("Delete album", `Delete "${album.name}"? Its photos stay in the gallery.`, [
+      { text: "Cancel", style: "cancel" },
+      { text: "Delete", style: "destructive", onPress: () => removeAlbum(album) }
+    ]);
+  }
+
+  async function removeAlbum(album: Album) {
+    try {
+      await deleteAlbum(token, album.id);
+      if (openAlbum?.album.id === album.id) {
+        setOpenAlbum(null);
+      }
+      await refresh();
+    } catch (error) {
+      Alert.alert("Could not delete album", error instanceof Error ? error.message : "Try again.");
+    }
+  }
+
+  function openAddPhotos() {
+    setPickerSelected(new Set());
+    setAddPhotosOpen(true);
+  }
+
+  function togglePickerPhoto(fileId: number) {
+    setPickerSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(fileId)) {
+        next.delete(fileId);
+      } else {
+        next.add(fileId);
+      }
+      return next;
+    });
+  }
+
+  async function confirmAddPhotos() {
+    if (!openAlbum || pickerSelected.size === 0) {
+      return;
+    }
+    setAlbumBusy(true);
+    try {
+      for (const fileId of pickerSelected) {
+        await addAlbumPhoto(token, openAlbum.album.id, fileId);
+      }
+      setAddPhotosOpen(false);
+      setOpenAlbum(await getAlbum(token, openAlbum.album.id));
+      await refresh();
+    } catch (error) {
+      Alert.alert("Could not add photos", error instanceof Error ? error.message : "Try again.");
+    } finally {
+      setAlbumBusy(false);
+    }
+  }
+
+  async function removePhotoFromAlbum(photo: AlbumPhoto) {
+    if (!openAlbum) {
+      return;
+    }
+    try {
+      setOpenAlbum(await removeAlbumPhoto(token, openAlbum.album.id, photo.id));
+      await refresh();
+    } catch (error) {
+      Alert.alert("Could not remove photo", error instanceof Error ? error.message : "Try again.");
+    }
+  }
+
+  function openAlbumPhoto(photo: AlbumPhoto) {
+    const index = openAlbum?.photos.findIndex((p) => p.id === photo.id) ?? -1;
+    if (index >= 0) {
+      setViewingAlbumId(openAlbum?.album.id ?? null);
+      setViewingIndex(index);
     }
   }
 
@@ -1172,53 +1359,91 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
   );
   const totalPhotos = visibleServerPhotos.length + visibleLocalPhotos.length;
 
-  const viewerPhotos: ViewerPhoto[] = [
-    ...visibleServerPhotos.map((file) => ({ kind: "server" as const, file })),
-    ...visibleLocalPhotos.map((photo) => ({ kind: "local" as const, photo }))
-  ];
+  // The viewer navigates through whatever list launched it: the filtered
+  // Photos grid, or the photos of the open album.
+  const albumViewerPhotos: ViewerPhoto[] =
+    viewingAlbumId !== null && openAlbum
+      ? openAlbum.photos.map((photo) => ({ kind: "server" as const, file: photo }))
+      : [];
+  const viewerPhotos: ViewerPhoto[] =
+    albumViewerPhotos.length > 0
+      ? albumViewerPhotos
+      : [
+          ...visibleServerPhotos.map((file) => ({ kind: "server" as const, file })),
+          ...visibleLocalPhotos.map((photo) => ({ kind: "local" as const, photo }))
+        ];
   const viewingPhoto =
     viewingIndex !== null ? viewerPhotos[viewingIndex] : undefined;
 
   return (
     <View style={styles.galleryRoot}>
+      <View style={styles.galleryHeader}>
+        <View>
+          <Text style={styles.adminTitle}>Gallery</Text>
+          <Text style={styles.gallerySubtitle}>Signed in as {user.username}</Text>
+        </View>
+        <View style={styles.galleryTabs}>
+          {["Photos", "Collections"].map((label, index) => (
+            <Pressable
+              key={label}
+              onPress={() => goToCard(index)}
+              style={[styles.galleryTab, cardIndex === index && styles.galleryTabActive]}
+            >
+              <Text
+                style={[styles.galleryTabText, cardIndex === index && styles.galleryTabTextActive]}
+              >
+                {label}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+      </View>
+
       <ScrollView
-        contentContainerStyle={styles.galleryContent}
-        refreshControl={
-          <RefreshControl
-            onRefresh={async () => {
-              try {
-                await Promise.all([refresh(), loadLocalPhotos()]);
-              } catch (error) {
-                Alert.alert("Refresh failed", error instanceof Error ? error.message : "Try again.");
-              }
-            }}
-            refreshing={loading}
-            tintColor="#0f766e"
-          />
-        }
+        ref={cardsRef}
+        decelerationRate="fast"
+        horizontal
+        onMomentumScrollEnd={(event) => {
+          const page = Math.round(event.nativeEvent.contentOffset.x / width);
+          setCardIndex(clamp(page, 0, 1));
+        }}
+        pagingEnabled
+        showsHorizontalScrollIndicator={false}
         style={styles.galleryScroll}
       >
-        <View style={styles.galleryHeader}>
-          <View>
-            <Text style={styles.adminTitle}>Gallery</Text>
-            <Text style={styles.gallerySubtitle}>Signed in as {user.username}</Text>
-          </View>
-          <View style={styles.photoCountBadge}>
-            <Text style={styles.photoCountText}>
-              {uploadingUri !== null
-                ? "Uploading…"
-                : uploadProgress
-                  ? `Uploading ${uploadProgress.done + 1}/${uploadProgress.total} · ${formatBytes(
-                      uploadProgress.currentBytes
-                    )}…`
-                  : lastUpload
-                    ? `✓ ${lastUpload.name} · ${formatBytes(lastUpload.size)} stored`
-                    : `${totalPhotos} ${totalPhotos === 1 ? "photo" : "photos"}`}
-            </Text>
-          </View>
-        </View>
+        {/* Photos card: storage, search, and the photo grid. */}
+        <View style={{ width }}>
+          <ScrollView
+            contentContainerStyle={styles.galleryContent}
+            refreshControl={
+              <RefreshControl
+                onRefresh={async () => {
+                  try {
+                    await Promise.all([refresh(), loadLocalPhotos()]);
+                  } catch (error) {
+                    Alert.alert("Refresh failed", error instanceof Error ? error.message : "Try again.");
+                  }
+                }}
+                refreshing={loading}
+                tintColor="#0f766e"
+              />
+            }
+          >
+            <View style={styles.photoCountBadge}>
+              <Text style={styles.photoCountText}>
+                {uploadingUri !== null
+                  ? "Uploading…"
+                  : uploadProgress
+                    ? `Uploading ${uploadProgress.done + 1}/${uploadProgress.total} · ${formatBytes(
+                        uploadProgress.currentBytes
+                      )}…`
+                    : lastUpload
+                      ? `✓ ${lastUpload.name} · ${formatBytes(lastUpload.size)} stored`
+                      : `${totalPhotos} ${totalPhotos === 1 ? "photo" : "photos"}`}
+              </Text>
+            </View>
 
-        <View style={styles.statusPanel}>
+            <View style={styles.statusPanel}>
           <View style={styles.storageHeader}>
             <Text style={styles.panelTitle}>Storage used</Text>
             <Text style={styles.storagePercent}>
@@ -1361,14 +1586,186 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
             </Text>
           </>
         )}
+          </ScrollView>
+        </View>
+
+        {/* Collections card: album grid, or the open album's photos. */}
+        <View style={{ width }}>
+          <ScrollView
+            contentContainerStyle={styles.galleryContent}
+            refreshControl={
+              <RefreshControl
+                onRefresh={async () => {
+                  try {
+                    await refresh();
+                    if (openAlbum) {
+                      setOpenAlbum(await getAlbum(token, openAlbum.album.id));
+                    }
+                  } catch (error) {
+                    Alert.alert("Refresh failed", error instanceof Error ? error.message : "Try again.");
+                  }
+                }}
+                refreshing={loading}
+                tintColor="#0f766e"
+              />
+            }
+          >
+            {openAlbum ? (
+              <>
+                <View style={styles.albumDetailHeader}>
+                  <Pressable
+                    onPress={() => setOpenAlbum(null)}
+                    style={({ pressed }) => [styles.backButton, pressed && styles.pressed]}
+                  >
+                    <Ionicons name="arrow-back" color="#0f766e" size={20} />
+                  </Pressable>
+                  <View style={styles.albumDetailTitleWrap}>
+                    <Text style={styles.albumDetailTitle}>{openAlbum.album.name}</Text>
+                    <Text style={styles.albumDetailSubtitle}>
+                      {openAlbum.album.photoCount} {openAlbum.album.photoCount === 1 ? "photo" : "photos"}
+                    </Text>
+                  </View>
+                  <Pressable
+                    onPress={() => openRenameAlbum(openAlbum.album)}
+                    style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
+                  >
+                    <Ionicons name="pencil" color="#0f766e" size={18} />
+                  </Pressable>
+                  <Pressable
+                    onPress={() => confirmDeleteAlbum(openAlbum.album)}
+                    style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
+                  >
+                    <Ionicons name="trash" color="#dc2626" size={18} />
+                  </Pressable>
+                </View>
+                <Pressable
+                  onPress={openAddPhotos}
+                  style={({ pressed }) => [styles.addToAlbumButton, pressed && styles.pressed]}
+                >
+                  <Ionicons name="images-outline" color="#0f766e" size={16} />
+                  <Text style={styles.addToAlbumText}>Add photos</Text>
+                </Pressable>
+                {openAlbum.photos.length === 0 ? (
+                  <View style={styles.statusPanel}>
+                    <Text style={styles.panelTitle}>No photos in this album</Text>
+                    <Text style={styles.panelBody}>
+                      Tap "Add photos" to pick photos from the gallery for this album.
+                    </Text>
+                  </View>
+                ) : (
+                  <View style={styles.photoGrid}>
+                    {openAlbum.photos.map((photo) => (
+                      <Pressable
+                        key={`album-${photo.id}`}
+                        onPress={() => openAlbumPhoto(photo)}
+                        style={({ pressed }) => [styles.photoCell, pressed && styles.pressed]}
+                      >
+                        <PhotoThumb source={serverThumbSource(photo)} />
+                        <Pressable
+                          onPress={() => toggleFavorite(photo)}
+                          style={({ pressed }) => [styles.favBadge, pressed && styles.pressed]}
+                        >
+                          <Ionicons
+                            color={photo.favorite ? "#fbbf24" : "#ffffff"}
+                            name={photo.favorite ? "star" : "star-outline"}
+                            size={14}
+                          />
+                        </Pressable>
+                        <Pressable
+                          onPress={() => removePhotoFromAlbum(photo)}
+                          style={({ pressed }) => [styles.trashBadge, pressed && styles.pressed]}
+                        >
+                          <Ionicons name="close-circle" color="#ffffff" size={14} />
+                        </Pressable>
+                      </Pressable>
+                    ))}
+                  </View>
+                )}
+              </>
+            ) : (
+              <>
+                <View style={styles.collectionsHeader}>
+                  <Text style={styles.panelTitle}>Collections</Text>
+                  <Pressable
+                    onPress={openCreateAlbum}
+                    style={({ pressed }) => [styles.createAlbumButton, pressed && styles.pressed]}
+                  >
+                    <Ionicons name="add" color="#ffffff" size={16} />
+                    <Text style={styles.createAlbumText}>New album</Text>
+                  </Pressable>
+                </View>
+                {albums.length === 0 ? (
+                  <View style={styles.statusPanel}>
+                    <Text style={styles.panelTitle}>No albums yet</Text>
+                    <Text style={styles.panelBody}>
+                      Create an album to group your backed-up photos, then add photos to it.
+                    </Text>
+                  </View>
+                ) : (
+                  <View style={styles.albumGrid}>
+                    {albums.map((album) => (
+                      <Pressable
+                        key={album.id}
+                        onPress={() => openAlbumDetail(album)}
+                        style={({ pressed }) => [styles.albumTile, pressed && styles.pressed]}
+                      >
+                        <View style={styles.albumCover}>
+                          {album.coverFileId !== 0 ? (
+                            <PhotoThumb source={serverThumbSource({ id: album.coverFileId } as BackedUpFile)} />
+                          ) : (
+                            <View style={styles.albumCoverEmpty}>
+                              <Ionicons name="images-outline" color="#94a3b8" size={28} />
+                            </View>
+                          )}
+                        </View>
+                        <View style={styles.albumTileInfo}>
+                          <Text numberOfLines={1} style={styles.albumTileName}>
+                            {album.name}
+                          </Text>
+                          <Text style={styles.albumTileCount}>
+                            {album.photoCount} {album.photoCount === 1 ? "photo" : "photos"}
+                          </Text>
+                        </View>
+                        <View style={styles.albumTileActions}>
+                          <Pressable
+                            onPress={() => openRenameAlbum(album)}
+                            style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
+                          >
+                            <Ionicons name="pencil" color="#0f766e" size={16} />
+                          </Pressable>
+                          <Pressable
+                            onPress={() => confirmDeleteAlbum(album)}
+                            style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
+                          >
+                            <Ionicons name="trash" color="#dc2626" size={16} />
+                          </Pressable>
+                        </View>
+                      </Pressable>
+                    ))}
+                  </View>
+                )}
+              </>
+            )}
+          </ScrollView>
+        </View>
       </ScrollView>
 
+      {/* The FAB does what the active card needs: add photos, create an
+          album, or add photos to the open album. */}
       <Pressable
-        disabled={picking || uploadingUri !== null || uploadProgress !== null}
-        onPress={addPhotos}
+        disabled={picking || uploadingUri !== null || uploadProgress !== null || albumBusy}
+        onPress={() => {
+          if (cardIndex === 1 && openAlbum) {
+            openAddPhotos();
+          } else if (cardIndex === 1) {
+            openCreateAlbum();
+          } else {
+            addPhotos();
+          }
+        }}
         style={({ pressed }) => [
           styles.fab,
-          (picking || uploadingUri !== null || uploadProgress !== null) && styles.disabled,
+          (picking || uploadingUri !== null || uploadProgress !== null || albumBusy) && styles.disabled,
           pressed && styles.pressed
         ]}
       >
@@ -1378,13 +1775,136 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
       {viewingIndex !== null && viewingPhoto ? (
         <PhotoViewer
           index={viewingIndex}
-          onClose={() => setViewingIndex(null)}
+          onClose={() => {
+            setViewingIndex(null);
+            setViewingAlbumId(null);
+          }}
           onDelete={confirmDeleteFromViewer}
           onNavigate={(index) => setViewingIndex(index)}
           photos={viewerPhotos}
           token={token}
         />
       ) : null}
+
+      {/* Create / rename album modal. */}
+      <Modal
+        animationType="slide"
+        onRequestClose={() => setAlbumModal(null)}
+        transparent
+        visible={albumModal !== null}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+          style={styles.modalOverlay}
+        >
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>
+              {albumModal?.mode === "rename" ? "Rename album" : "New album"}
+            </Text>
+            <TextInput
+              autoFocus
+              onChangeText={setAlbumName}
+              onSubmitEditing={saveAlbum}
+              placeholder="Album name"
+              placeholderTextColor="#94a3b8"
+              style={styles.input}
+              value={albumName}
+            />
+            <View style={styles.modalActions}>
+              <Pressable
+                onPress={() => setAlbumModal(null)}
+                style={({ pressed }) => [styles.secondaryButton, pressed && styles.pressed]}
+              >
+                <Text style={styles.secondaryText}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                disabled={albumBusy}
+                onPress={saveAlbum}
+                style={({ pressed }) => [styles.primaryButton, pressed && styles.pressed]}
+              >
+                {albumBusy ? (
+                  <ActivityIndicator color="#ffffff" />
+                ) : (
+                  <Text style={styles.primaryText}>
+                    {albumModal?.mode === "rename" ? "Rename" : "Create"}
+                  </Text>
+                )}
+              </Pressable>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Add photos to the open album: pick from every backed-up photo. */}
+      <Modal
+        animationType="slide"
+        onRequestClose={() => setAddPhotosOpen(false)}
+        transparent
+        visible={addPhotosOpen && openAlbum !== null}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={styles.pickerCard}>
+            <View style={styles.pickerHeader}>
+              <Text style={styles.modalTitle}>Add to {openAlbum?.album.name}</Text>
+              <Pressable
+                onPress={() => setAddPhotosOpen(false)}
+                style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
+              >
+                <Ionicons name="close" color="#64748b" size={20} />
+              </Pressable>
+            </View>
+            <ScrollView style={styles.pickerScroll}>
+              {serverPhotos.length === 0 ? (
+                <Text style={styles.hintText}>No backed-up photos to add yet.</Text>
+              ) : (
+                <View style={styles.photoGrid}>
+                  {serverPhotos.map((file) => {
+                    const selected = pickerSelected.has(file.id);
+                    const inAlbum = openAlbum?.photos.some((p) => p.id === file.id) ?? false;
+                    return (
+                      <Pressable
+                        key={`pick-${file.id}`}
+                        onPress={() => togglePickerPhoto(file.id)}
+                        style={({ pressed }) => [styles.photoCell, pressed && styles.pressed]}
+                      >
+                        <PhotoThumb source={serverThumbSource(file)} />
+                        {inAlbum ? (
+                          <View style={styles.pickerInAlbum}>
+                            <Ionicons name="checkmark-done" color="#ffffff" size={12} />
+                          </View>
+                        ) : (
+                          <View style={[styles.pickerCheck, selected && styles.pickerCheckOn]}>
+                            {selected ? (
+                              <Ionicons name="checkmark" color="#ffffff" size={12} />
+                            ) : null}
+                          </View>
+                        )}
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              )}
+            </ScrollView>
+            <Pressable
+              disabled={albumBusy || pickerSelected.size === 0}
+              onPress={confirmAddPhotos}
+              style={({ pressed }) => [
+                styles.primaryButton,
+                (albumBusy || pickerSelected.size === 0) && styles.disabled,
+                pressed && styles.pressed
+              ]}
+            >
+              {albumBusy ? (
+                <ActivityIndicator color="#ffffff" />
+              ) : (
+                <Text style={styles.primaryText}>
+                  Add {pickerSelected.size} {pickerSelected.size === 1 ? "photo" : "photos"}
+                </Text>
+              )}
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -3415,6 +3935,184 @@ const styles = StyleSheet.create({
     fontSize: 13,
     marginTop: 12,
     textAlign: "center"
+  },
+  galleryTabs: {
+    backgroundColor: "#e2e8f0",
+    borderRadius: 10,
+    flexDirection: "row",
+    padding: 3
+  },
+  galleryTab: {
+    borderRadius: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 7
+  },
+  galleryTabActive: {
+    backgroundColor: "#ffffff"
+  },
+  galleryTabText: {
+    color: "#64748b",
+    fontSize: 14,
+    fontWeight: "700"
+  },
+  galleryTabTextActive: {
+    color: "#0f766e"
+  },
+  collectionsHeader: {
+    alignItems: "center",
+    flexDirection: "row",
+    justifyContent: "space-between"
+  },
+  createAlbumButton: {
+    alignItems: "center",
+    backgroundColor: "#0f766e",
+    borderRadius: 10,
+    flexDirection: "row",
+    gap: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 9
+  },
+  createAlbumText: {
+    color: "#ffffff",
+    fontSize: 14,
+    fontWeight: "800"
+  },
+  albumGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 12
+  },
+  albumTile: {
+    backgroundColor: "#ffffff",
+    borderColor: "#e2e8f0",
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: 10,
+    width: "47.5%"
+  },
+  albumCover: {
+    aspectRatio: 1,
+    borderRadius: 8,
+    overflow: "hidden",
+    width: "100%"
+  },
+  albumCoverEmpty: {
+    alignItems: "center",
+    backgroundColor: "#f1f5f9",
+    borderRadius: 8,
+    height: "100%",
+    justifyContent: "center",
+    width: "100%"
+  },
+  albumTileInfo: {
+    marginTop: 8
+  },
+  albumTileName: {
+    color: "#0f172a",
+    fontSize: 14,
+    fontWeight: "800"
+  },
+  albumTileCount: {
+    color: "#64748b",
+    fontSize: 12,
+    marginTop: 2
+  },
+  albumTileActions: {
+    flexDirection: "row",
+    gap: 4,
+    justifyContent: "flex-end",
+    marginTop: 6
+  },
+  iconButton: {
+    alignItems: "center",
+    borderRadius: 8,
+    height: 34,
+    justifyContent: "center",
+    width: 34
+  },
+  albumDetailHeader: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 10
+  },
+  backButton: {
+    alignItems: "center",
+    backgroundColor: "#e6f4f0",
+    borderRadius: 10,
+    height: 38,
+    justifyContent: "center",
+    width: 38
+  },
+  albumDetailTitleWrap: {
+    flex: 1
+  },
+  albumDetailTitle: {
+    color: "#0f172a",
+    fontSize: 18,
+    fontWeight: "800"
+  },
+  albumDetailSubtitle: {
+    color: "#64748b",
+    fontSize: 13,
+    marginTop: 2
+  },
+  addToAlbumButton: {
+    alignItems: "center",
+    alignSelf: "flex-start",
+    backgroundColor: "#e6f4f0",
+    borderRadius: 10,
+    flexDirection: "row",
+    gap: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 9
+  },
+  addToAlbumText: {
+    color: "#0f766e",
+    fontSize: 14,
+    fontWeight: "800"
+  },
+  pickerCard: {
+    backgroundColor: "#ffffff",
+    borderRadius: 16,
+    height: "85%",
+    padding: 20
+  },
+  pickerHeader: {
+    alignItems: "center",
+    flexDirection: "row",
+    justifyContent: "space-between"
+  },
+  pickerScroll: {
+    flex: 1,
+    marginTop: 12
+  },
+  pickerInAlbum: {
+    alignItems: "center",
+    backgroundColor: "#0f766e",
+    borderRadius: 10,
+    height: 20,
+    justifyContent: "center",
+    position: "absolute",
+    right: 4,
+    top: 4,
+    width: 20
+  },
+  pickerCheck: {
+    alignItems: "center",
+    backgroundColor: "rgba(255, 255, 255, 0.9)",
+    borderColor: "#94a3b8",
+    borderRadius: 10,
+    borderWidth: 1,
+    height: 20,
+    justifyContent: "center",
+    position: "absolute",
+    right: 4,
+    top: 4,
+    width: 20
+  },
+  pickerCheckOn: {
+    backgroundColor: "#0f766e",
+    borderColor: "#0f766e"
   },
   fab: {
     alignItems: "center",

@@ -112,6 +112,26 @@ type PlaylistTrack struct {
 	Position int `json:"position"`
 }
 
+// Album is a user-curated collection of photos, listed with their photo
+// counts (like playlists for the gallery). CoverFileID is the first photo
+// in the album (0 when empty) so lists can show a thumbnail without loading
+// every album's photos.
+type Album struct {
+	ID          int       `json:"id"`
+	UserID      int       `json:"userId"`
+	Name        string    `json:"name"`
+	PhotoCount  int       `json:"photoCount"`
+	CoverFileID int       `json:"coverFileId"`
+	CreatedAt   time.Time `json:"createdAt"`
+}
+
+// AlbumPhoto is a file inside an album together with its 1-based position.
+// Photos are stored in insertion order.
+type AlbumPhoto struct {
+	File
+	Position int `json:"position"`
+}
+
 // migrations are applied in order; PRAGMA user_version tracks the current
 // schema version so each migration runs exactly once.
 var migrations = []string{
@@ -188,6 +208,24 @@ var migrations = []string{
 	ALTER TABLE files ADD COLUMN duration_seconds INTEGER;`,
 	// v9: favorites — a user can star any file for quick access.
 	`ALTER TABLE files ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;`,
+	// v10: photo albums. album_files links files (in insertion order via
+	// position) to an album; a file may appear in many albums but only once
+	// per album (PK on album_id + file_id).
+	`CREATE TABLE IF NOT EXISTS albums (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		user_id    INTEGER NOT NULL,
+		name       TEXT    NOT NULL,
+		created_at TEXT    NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_albums_user_id ON albums(user_id);
+	CREATE TABLE IF NOT EXISTS album_files (
+		album_id  INTEGER NOT NULL,
+		file_id   INTEGER NOT NULL,
+		position  INTEGER NOT NULL,
+		added_at  TEXT    NOT NULL,
+		PRIMARY KEY (album_id, file_id)
+	);
+	CREATE INDEX IF NOT EXISTS idx_album_files_album ON album_files(album_id);`,
 }
 
 // Store persists uploaded file metadata in SQLite and their bytes under the
@@ -653,8 +691,12 @@ func (s *Store) Delete(userID, id int) (bool, error) {
 	if n == 0 {
 		return false, nil
 	}
-	// Removing the file also drops it from every playlist that referenced it.
+	// Removing the file also drops it from every playlist and album that
+	// referenced it.
 	if _, err := s.db.Exec("DELETE FROM playlist_files WHERE file_id = ?", id); err != nil {
+		return true, err
+	}
+	if _, err := s.db.Exec("DELETE FROM album_files WHERE file_id = ?", id); err != nil {
 		return true, err
 	}
 	for _, d := range s.drives {
@@ -712,8 +754,12 @@ func (s *Store) DeleteUserData(userID int) (int, error) {
 	if _, err := s.db.Exec("DELETE FROM folders WHERE user_id = ?", userID); err != nil {
 		return len(ids), err
 	}
-	// Playlists are user data too, so a data reset clears them entirely.
+	// Playlists and albums are user data too, so a data reset clears them
+	// entirely.
 	if _, err := s.db.Exec("DELETE FROM playlists WHERE user_id = ?", userID); err != nil {
+		return len(ids), err
+	}
+	if _, err := s.db.Exec("DELETE FROM albums WHERE user_id = ?", userID); err != nil {
 		return len(ids), err
 	}
 	return len(ids), nil
@@ -1137,6 +1183,216 @@ func (s *Store) renumberPlaylist(userID, playlistID int) error {
 	return nil
 }
 
+// CreateAlbum creates a new empty album for the user.
+func (s *Store) CreateAlbum(userID int, name string) (Album, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return Album{}, errors.New("album name is required")
+	}
+	res, err := s.db.Exec(
+		"INSERT INTO albums (user_id, name, created_at) VALUES (?, ?, ?)",
+		userID, name, formatTime(time.Now().UTC()),
+	)
+	if err != nil {
+		return Album{}, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return Album{}, err
+	}
+	return Album{ID: int(id), UserID: userID, Name: name, CreatedAt: time.Now().UTC()}, nil
+}
+
+// ListAlbums returns the user's albums (newest first) with their photo
+// counts.
+func (s *Store) ListAlbums(userID int) ([]Album, error) {
+	rows, err := s.db.Query(
+		`SELECT a.id, a.user_id, a.name, a.created_at, COUNT(af.file_id),
+		        COALESCE((SELECT af2.file_id FROM album_files af2 WHERE af2.album_id = a.id ORDER BY af2.position LIMIT 1), 0)
+		 FROM albums a LEFT JOIN album_files af ON af.album_id = a.id
+		 WHERE a.user_id = ?
+		 GROUP BY a.id ORDER BY a.id DESC`,
+		userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	albums := []Album{}
+	for rows.Next() {
+		var a Album
+		var createdAt string
+		if err := rows.Scan(&a.ID, &a.UserID, &a.Name, &createdAt, &a.PhotoCount, &a.CoverFileID); err != nil {
+			return nil, err
+		}
+		parsed, err := time.Parse(time.RFC3339Nano, createdAt)
+		if err != nil {
+			return nil, fmt.Errorf("parse album created_at: %w", err)
+		}
+		a.CreatedAt = parsed
+		albums = append(albums, a)
+	}
+	return albums, rows.Err()
+}
+
+// GetAlbum returns one of the user's albums. Returns ErrNotFound when the
+// album does not belong to the user or does not exist.
+func (s *Store) GetAlbum(userID, id int) (Album, error) {
+	var a Album
+	var createdAt string
+	err := s.db.QueryRow(
+		`SELECT a.id, a.user_id, a.name, a.created_at, COUNT(af.file_id),
+		        COALESCE((SELECT af2.file_id FROM album_files af2 WHERE af2.album_id = a.id ORDER BY af2.position LIMIT 1), 0)
+		 FROM albums a LEFT JOIN album_files af ON af.album_id = a.id
+		 WHERE a.id = ? AND a.user_id = ?
+		 GROUP BY a.id`,
+		id, userID,
+	).Scan(&a.ID, &a.UserID, &a.Name, &createdAt, &a.PhotoCount, &a.CoverFileID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Album{}, ErrNotFound
+	}
+	if err != nil {
+		return Album{}, err
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, createdAt)
+	if err != nil {
+		return Album{}, fmt.Errorf("parse album created_at: %w", err)
+	}
+	a.CreatedAt = parsed
+	return a, nil
+}
+
+// AlbumPhotos returns the files in an album in insertion order. The album
+// must belong to the user.
+func (s *Store) AlbumPhotos(userID, albumID int) ([]AlbumPhoto, error) {
+	if _, err := s.GetAlbum(userID, albumID); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(
+		`SELECT f.id, f.user_id, f.name, f.content_type, f.size, f.sha256, f.drive_id, f.folder_id, f.created_at, f.title, f.artist, f.album, f.has_artwork, f.genre, f.duration_seconds, f.favorite, af.position
+		 FROM album_files af JOIN files f ON f.id = af.file_id
+		 WHERE af.album_id = ? AND f.user_id = ?
+		 ORDER BY af.position`,
+		albumID, userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	photos := []AlbumPhoto{}
+	for rows.Next() {
+		photo, err := scanAlbumPhoto(rows)
+		if err != nil {
+			return nil, err
+		}
+		photos = append(photos, photo)
+	}
+	return photos, rows.Err()
+}
+
+// RenameAlbum updates an album's name. Returns ErrNotFound when the album
+// does not belong to the user or does not exist.
+func (s *Store) RenameAlbum(userID, id int, name string) (Album, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return Album{}, errors.New("album name is required")
+	}
+	res, err := s.db.Exec(
+		"UPDATE albums SET name = ? WHERE id = ? AND user_id = ?",
+		name, id, userID,
+	)
+	if err != nil {
+		return Album{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return Album{}, err
+	}
+	if n == 0 {
+		return Album{}, ErrNotFound
+	}
+	return s.GetAlbum(userID, id)
+}
+
+// DeleteAlbum removes the album and its file links. Returns ErrNotFound when
+// the album does not belong to the user or does not exist.
+func (s *Store) DeleteAlbum(userID, id int) error {
+	if _, err := s.GetAlbum(userID, id); err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("DELETE FROM album_files WHERE album_id = ?", id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM albums WHERE id = ? AND user_id = ?", id, userID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// AddAlbumFile appends a file to the end of an album. The album and the file
+// must both belong to the user. Adding the same file twice is a no-op (a
+// file appears once per album).
+func (s *Store) AddAlbumFile(userID, albumID, fileID int) error {
+	if _, err := s.GetAlbum(userID, albumID); err != nil {
+		return err
+	}
+	if _, err := s.Get(userID, fileID); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return errors.New("file not found")
+		}
+		return err
+	}
+	now := formatTime(time.Now().UTC())
+	_, err := s.db.Exec(
+		`INSERT OR IGNORE INTO album_files (album_id, file_id, position, added_at)
+		 SELECT ?, ?, COALESCE(MAX(position), 0) + 1, ?
+		 FROM album_files WHERE album_id = ?`,
+		albumID, fileID, now, albumID,
+	)
+	return err
+}
+
+// RemoveAlbumFile removes a file from an album and renumbers the rest so
+// positions stay contiguous. Returns ErrNotFound when the album does not
+// belong to the user; removing a photo that is not in the album is a no-op.
+func (s *Store) RemoveAlbumFile(userID, albumID, fileID int) error {
+	if _, err := s.GetAlbum(userID, albumID); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(
+		"DELETE FROM album_files WHERE album_id = ? AND file_id = ?",
+		albumID, fileID,
+	); err != nil {
+		return err
+	}
+	return s.renumberAlbum(userID, albumID)
+}
+
+// renumberAlbum rewrites positions 1..n in album order so removals do not
+// leave gaps.
+func (s *Store) renumberAlbum(userID, albumID int) error {
+	photos, err := s.AlbumPhotos(userID, albumID)
+	if err != nil {
+		return err
+	}
+	for i, photo := range photos {
+		if _, err := s.db.Exec(
+			"UPDATE album_files SET position = ? WHERE album_id = ? AND file_id = ?",
+			i+1, albumID, photo.ID,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // SetFavorite marks a file as a favorite (or not). Returns ErrNotFound when
 // the file does not belong to the user or does not exist.
 func (s *Store) SetFavorite(userID, id int, favorite bool) (File, error) {
@@ -1473,4 +1729,37 @@ func scanPlaylistTrack(row playlistRowScanner) (PlaylistTrack, error) {
 	}
 	track.CreatedAt = parsed
 	return track, nil
+}
+
+// scanAlbumPhoto reads one album photo row: the file columns (with the
+// nullable folder_id) followed by the photo's position.
+type albumRowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanAlbumPhoto(row albumRowScanner) (AlbumPhoto, error) {
+	var photo AlbumPhoto
+	var folderID sql.NullInt64
+	var createdAt string
+	var hasArtwork, favorite int
+	err := row.Scan(
+		&photo.ID, &photo.UserID, &photo.Name, &photo.ContentType, &photo.Size, &photo.SHA256,
+		&photo.DriveID, &folderID, &createdAt, &photo.Title, &photo.Artist, &photo.Album,
+		&hasArtwork, &photo.Genre, &photo.DurationSeconds, &favorite, &photo.Position,
+	)
+	if err != nil {
+		return AlbumPhoto{}, err
+	}
+	if folderID.Valid {
+		value := int(folderID.Int64)
+		photo.FolderID = &value
+	}
+	photo.HasArtwork = hasArtwork != 0
+	photo.Favorite = favorite != 0
+	parsed, err := time.Parse(time.RFC3339Nano, createdAt)
+	if err != nil {
+		return AlbumPhoto{}, fmt.Errorf("parse created_at: %w", err)
+	}
+	photo.CreatedAt = parsed
+	return photo, nil
 }

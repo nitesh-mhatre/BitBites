@@ -570,6 +570,185 @@ func TestDeleteUserDataClearsPlaylists(t *testing.T) {
 	}
 }
 
+func TestAlbumCRUD(t *testing.T) {
+	store := newTestStore(t)
+
+	// An album needs a non-empty name.
+	if _, err := store.CreateAlbum(1, "  "); err == nil {
+		t.Fatal("expected error for blank album name")
+	}
+
+	a, err := store.CreateAlbum(1, "Holiday")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.ID == 0 || a.Name != "Holiday" || a.PhotoCount != 0 {
+		t.Fatalf("unexpected album: %+v", a)
+	}
+
+	albums, err := store.ListAlbums(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(albums) != 1 || albums[0].Name != "Holiday" {
+		t.Fatalf("unexpected list: %+v", albums)
+	}
+
+	renamed, err := store.RenameAlbum(1, a.ID, "Beach")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if renamed.Name != "Beach" {
+		t.Fatalf("expected renamed album, got %+v", renamed)
+	}
+
+	// Other users cannot see, rename, or delete it.
+	if _, err := store.ListAlbums(2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetAlbum(2, a.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for cross-user get, got %v", err)
+	}
+	if _, err := store.RenameAlbum(2, a.ID, "x"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for cross-user rename, got %v", err)
+	}
+	if err := store.DeleteAlbum(2, a.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for cross-user delete, got %v", err)
+	}
+
+	if err := store.DeleteAlbum(1, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetAlbum(1, a.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected album gone after delete, got %v", err)
+	}
+}
+
+func TestAlbumPhotos(t *testing.T) {
+	store := newTestStore(t)
+
+	photoA, err := store.Create(1, "a.jpg", "image/jpeg", 0, strings.NewReader("bytes a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	photoB, err := store.Create(1, "b.jpg", "image/jpeg", 0, strings.NewReader("bytes b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A file from another user must never be addable to this album.
+	photoForeign, err := store.Create(2, "foreign.jpg", "image/jpeg", 0, strings.NewReader("bytes f"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a, err := store.CreateAlbum(1, "Holiday")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Adding the same photo twice keeps a single copy in the album.
+	if err := store.AddAlbumFile(1, a.ID, photoA.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddAlbumFile(1, a.ID, photoA.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddAlbumFile(1, a.ID, photoB.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cross-user or missing files are rejected.
+	if err := store.AddAlbumFile(1, a.ID, photoForeign.ID); err == nil {
+		t.Fatal("expected error adding a foreign file")
+	}
+	if err := store.AddAlbumFile(1, a.ID, 9999); err == nil {
+		t.Fatal("expected error adding a missing file")
+	}
+	if err := store.AddAlbumFile(2, a.ID, photoA.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound adding to foreign album, got %v", err)
+	}
+
+	photos, err := store.AlbumPhotos(1, a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(photos) != 2 {
+		t.Fatalf("expected 2 photos, got %+v", photos)
+	}
+	if photos[0].Name != "a.jpg" || photos[0].Position != 1 {
+		t.Fatalf("unexpected first photo: %+v", photos[0])
+	}
+	if photos[1].Name != "b.jpg" || photos[1].Position != 2 {
+		t.Fatalf("unexpected second photo: %+v", photos[1])
+	}
+
+	// Photo counts are reflected on the album record.
+	detail, err := store.GetAlbum(1, a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.PhotoCount != 2 {
+		t.Fatalf("expected photo count 2, got %d", detail.PhotoCount)
+	}
+
+	// Removing a photo leaves the other in place.
+	if err := store.RemoveAlbumFile(1, a.ID, photoA.ID); err != nil {
+		t.Fatal(err)
+	}
+	photos, err = store.AlbumPhotos(1, a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(photos) != 1 || photos[0].Name != "b.jpg" {
+		t.Fatalf("unexpected photos after remove: %+v", photos)
+	}
+
+	// Deleting a file cleans it out of every album that referenced it.
+	if err := store.AddAlbumFile(1, a.ID, photoA.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Delete(1, photoA.ID); err != nil {
+		t.Fatal(err)
+	}
+	photos, err = store.AlbumPhotos(1, a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(photos) != 1 || photos[0].Name != "b.jpg" {
+		t.Fatalf("expected deleted file gone from album, got %+v", photos)
+	}
+}
+
+func TestDeleteUserDataClearsAlbums(t *testing.T) {
+	store := newTestStore(t)
+	photo, err := store.Create(1, "a.jpg", "image/jpeg", 0, strings.NewReader("bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := store.CreateAlbum(1, "Mine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddAlbumFile(1, a.ID, photo.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Another user's album survives.
+	other, err := store.CreateAlbum(2, "Theirs")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.DeleteUserData(1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetAlbum(1, a.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected user 1 albums cleared, got %v", err)
+	}
+	if _, err := store.GetAlbum(2, other.ID); err != nil {
+		t.Fatalf("expected user 2 album to survive, got %v", err)
+	}
+}
+
 func TestRenameAndFavorite(t *testing.T) {
 	store := newTestStore(t)
 

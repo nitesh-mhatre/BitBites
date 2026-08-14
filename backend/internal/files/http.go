@@ -536,6 +536,188 @@ func RegisterRoutes(mux *http.ServeMux, store *Store, authStore *auth.Store) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 
+	mux.HandleFunc("GET /api/albums", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		albums, err := store.ListAlbums(user.ID)
+		if err != nil {
+			auth.WriteError(w, http.StatusInternalServerError, "could not list albums")
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"albums": albums})
+	})
+
+	mux.HandleFunc("POST /api/albums", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			auth.WriteError(w, http.StatusBadRequest, "invalid JSON request body")
+			return
+		}
+
+		album, err := store.CreateAlbum(user.ID, req.Name)
+		if err != nil {
+			auth.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		auth.WriteJSON(w, http.StatusCreated, map[string]any{"album": album})
+	})
+
+	mux.HandleFunc("GET /api/albums/{id}", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		id, ok := parseFileID(w, r)
+		if !ok {
+			return
+		}
+
+		album, err := store.GetAlbum(user.ID, id)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				auth.WriteError(w, http.StatusNotFound, "album not found")
+				return
+			}
+			auth.WriteError(w, http.StatusInternalServerError, "could not load album")
+			return
+		}
+		photos, err := store.AlbumPhotos(user.ID, id)
+		if err != nil {
+			auth.WriteError(w, http.StatusInternalServerError, "could not load album photos")
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"album": album, "photos": photos})
+	})
+
+	mux.HandleFunc("PATCH /api/albums/{id}", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		id, ok := parseFileID(w, r)
+		if !ok {
+			return
+		}
+
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			auth.WriteError(w, http.StatusBadRequest, "invalid JSON request body")
+			return
+		}
+
+		album, err := store.RenameAlbum(user.ID, id, req.Name)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				auth.WriteError(w, http.StatusNotFound, "album not found")
+				return
+			}
+			auth.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"album": album})
+	})
+
+	mux.HandleFunc("DELETE /api/albums/{id}", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		id, ok := parseFileID(w, r)
+		if !ok {
+			return
+		}
+
+		if err := store.DeleteAlbum(user.ID, id); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				auth.WriteError(w, http.StatusNotFound, "album not found")
+				return
+			}
+			auth.WriteError(w, http.StatusInternalServerError, "could not delete album")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("POST /api/albums/{id}/photos", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		id, ok := parseFileID(w, r)
+		if !ok {
+			return
+		}
+
+		var req struct {
+			FileID int `json:"fileId"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			auth.WriteError(w, http.StatusBadRequest, "invalid JSON request body")
+			return
+		}
+
+		if err := store.AddAlbumFile(user.ID, id, req.FileID); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				auth.WriteError(w, http.StatusNotFound, "album not found")
+				return
+			}
+			auth.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeAlbumDetail(w, store, user.ID, id)
+	})
+
+	mux.HandleFunc("DELETE /api/albums/{id}/photos/{fileId}", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		id, ok := parseFileID(w, r)
+		if !ok {
+			return
+		}
+
+		fileID, err := strconv.Atoi(r.PathValue("fileId"))
+		if err != nil || fileID <= 0 {
+			auth.WriteError(w, http.StatusBadRequest, "invalid file id")
+			return
+		}
+
+		if err := store.RemoveAlbumFile(user.ID, id, fileID); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				auth.WriteError(w, http.StatusNotFound, "album not found")
+				return
+			}
+			auth.WriteError(w, http.StatusInternalServerError, "could not update album")
+			return
+		}
+		writeAlbumDetail(w, store, user.ID, id)
+	})
+
 	mux.HandleFunc("GET /api/playlists", func(w http.ResponseWriter, r *http.Request) {
 		user, err := auth.UserFromRequest(r, authStore)
 		if err != nil {
@@ -748,6 +930,22 @@ func RegisterRoutes(mux *http.ServeMux, store *Store, authStore *auth.Store) {
 		}
 		writePlaylistDetail(w, store, user.ID, id)
 	})
+}
+
+// writeAlbumDetail writes an album and its ordered photos; used after
+// add/remove photo so the client can update in place.
+func writeAlbumDetail(w http.ResponseWriter, store *Store, userID, albumID int) {
+	album, err := store.GetAlbum(userID, albumID)
+	if err != nil {
+		auth.WriteError(w, http.StatusInternalServerError, "could not load album")
+		return
+	}
+	photos, err := store.AlbumPhotos(userID, albumID)
+	if err != nil {
+		auth.WriteError(w, http.StatusInternalServerError, "could not load album photos")
+		return
+	}
+	auth.WriteJSON(w, http.StatusOK, map[string]any{"album": album, "photos": photos})
 }
 
 // writePlaylistDetail writes a playlist and its ordered tracks; used after

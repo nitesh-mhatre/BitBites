@@ -4,6 +4,21 @@
 
 Status: `Done`
 
+- Implemented BB-023: gallery albums.
+- The Gallery now has the same side-swappable card layout as Music: a
+  Photos card (all backed-up photos, search, favorites, storage panel) and a
+  Collections card with album tiles (cover thumbnail + photo count) that can
+  be created, renamed, and deleted. Opening an album shows its photos with
+  add/remove, favorites, and the full-screen viewer over the album's photos.
+  Backend: migration v10 adds `albums` + `album_files` (user-scoped, photo
+  once per album, insertion order), with `coverFileId` on album records so
+  tiles show covers without loading every album; deleting a photo cascades
+  out of every album and data reset clears albums. Routes mirror playlists:
+  `GET/POST /api/albums`, `GET/PATCH/DELETE /api/albums/{id}`, `POST
+  /api/albums/{id}/photos`, `DELETE /api/albums/{id}/photos/{fileId}`.
+  Verified with `go test ./...`, `go vet`, `tsc --noEmit`, an iOS Metro
+  bundle export, and a live smoke test (create → add 3 photos → cover in
+  list → remove/rename → file-delete cascade → delete album).
 - Implemented BB-022: media filtering fixes + six usability features.
 - Bug fix: the Gallery rendered every server file (including audio and
   documents) as a photo tile — the grid, viewer, and counts now use only

@@ -48,6 +48,8 @@ Status: `Done`
 - [x] Add media detail view (full-screen photo viewer with pinch-zoom,
       navigate, delete, and SHA-256 verify).
 - [x] Prepare thumbnail worker task.
+- [x] Gallery albums: Photos/Collections side-swappable cards with
+      create/rename/delete albums and add/remove photos.
 
 ## Milestone 5: Documents and Music
 
