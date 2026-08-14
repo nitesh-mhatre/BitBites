@@ -4,6 +4,28 @@
 
 Status: `In Progress`
 
+- Implemented BB-019: document backup & safe-area fix.
+- All tab screens are now wrapped in a top safe-area inset (ScreenShell) so
+  content no longer overlaps the clock/network indicators. The Documents tab
+  became a real screen: manual uploads via `expo-document-picker` (dropped
+  into the folder you are viewing), folder/subfolder navigation with a
+  breadcrumb, New Folder modal, folder + document delete, a recent-documents
+  list, and open-in-other-app via `expo-sharing` after downloading to cache
+  (web opens the URL). Backend gained folders: migration v5 adds a `folders`
+  table and `files.folder_id`, with user-scoped `GET/POST /api/folders`,
+  `DELETE /api/folders/{id}` (recursive; files move to root), and
+  `PATCH /api/files/{id}` to move a file into a folder. Verified with
+  `go test ./...`, `go vet`, `tsc --noEmit`, and an iOS Metro bundle.
+- Implemented BB-018: home dashboard & settings reorganization.
+- System settings (the automatic-sync schedule) moved from the Backups tab
+  into the Settings tab's new "System" panel. The Admin tab gained a
+  "Storage / RAID" panel that reads `GET /api/drives` and switches
+  mirror/independent mode via `PUT /api/drives/mode`, listing each drive with
+  online/offline status. Home was renamed Dashboard, now shows the RAID
+  mechanism (mode + drives), memory details (storage used/quota bar plus
+  drive and file counts), and absorbed "Back up now" + the backup jobs list
+  from the removed Backups tab. Gallery is now the landing tab
+  (`initialRouteName="Gallery"`). Verified with `tsc --noEmit`.
 - Implemented BB-014: real reset-data.
 - The admin reset-data endpoint now deletes a user's stored files for real
   (bytes on every drive, cached thumbnails, and metadata rows). The files

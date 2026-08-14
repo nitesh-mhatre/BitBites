@@ -271,6 +271,100 @@ func RegisterRoutes(mux *http.ServeMux, store *Store, authStore *auth.Store) {
 		auth.WriteJSON(w, http.StatusOK, map[string]any{"mode": mode, "drives": drives})
 	})
 
+	mux.HandleFunc("GET /api/folders", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		folders, err := store.ListFolders(user.ID)
+		if err != nil {
+			auth.WriteError(w, http.StatusInternalServerError, "could not list folders")
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"folders": folders})
+	})
+
+	mux.HandleFunc("POST /api/folders", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		var req struct {
+			Name     string `json:"name"`
+			ParentID *int   `json:"parentId"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			auth.WriteError(w, http.StatusBadRequest, "invalid JSON request body")
+			return
+		}
+
+		folder, err := store.CreateFolder(user.ID, req.Name, req.ParentID)
+		if err != nil {
+			auth.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		auth.WriteJSON(w, http.StatusCreated, map[string]any{"folder": folder})
+	})
+
+	mux.HandleFunc("DELETE /api/folders/{id}", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		id, ok := parseFileID(w, r)
+		if !ok {
+			return
+		}
+
+		if err := store.DeleteFolder(user.ID, id); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				auth.WriteError(w, http.StatusNotFound, "folder not found")
+				return
+			}
+			auth.WriteError(w, http.StatusInternalServerError, "could not delete folder")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("PATCH /api/files/{id}", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		id, ok := parseFileID(w, r)
+		if !ok {
+			return
+		}
+
+		var req struct {
+			FolderID *int `json:"folderId"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			auth.WriteError(w, http.StatusBadRequest, "invalid JSON request body")
+			return
+		}
+
+		f, err := store.MoveFile(user.ID, id, req.FolderID)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				auth.WriteError(w, http.StatusNotFound, "file not found")
+				return
+			}
+			auth.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"file": f})
+	})
+
 	mux.HandleFunc("DELETE /api/files/{id}", func(w http.ResponseWriter, r *http.Request) {
 		user, err := auth.UserFromRequest(r, authStore)
 		if err != nil {

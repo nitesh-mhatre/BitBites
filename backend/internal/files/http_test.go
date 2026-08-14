@@ -341,6 +341,166 @@ func TestDrivesEndpoints(t *testing.T) {
 	}
 }
 
+func TestFolderLifecycle(t *testing.T) {
+	authStore, _, mux := newTestServer(t)
+	if _, err := authStore.Register("admin", "password123", nil); err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := authStore.Login("admin", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a root folder, then a subfolder inside it.
+	rr := doRequest(mux, "POST", "/api/folders", token, `{"name":"Taxes"}`)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var root struct {
+		Folder Folder `json:"folder"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &root); err != nil {
+		t.Fatal(err)
+	}
+	if root.Folder.Name != "Taxes" || root.Folder.ParentID != nil {
+		t.Fatalf("unexpected root folder: %+v", root.Folder)
+	}
+
+	rr = doRequest(mux, "POST", "/api/folders", token, fmt.Sprintf(`{"name":"2026","parentId":%d}`, root.Folder.ID))
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var sub struct {
+		Folder Folder `json:"folder"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &sub); err != nil {
+		t.Fatal(err)
+	}
+	if sub.Folder.ParentID == nil || *sub.Folder.ParentID != root.Folder.ID {
+		t.Fatalf("expected subfolder parent %d, got %+v", root.Folder.ID, sub.Folder)
+	}
+
+	// List returns both, and empty names / unknown parents are rejected.
+	rr = doRequest(mux, "GET", "/api/folders", token, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	var listed struct {
+		Folders []Folder `json:"folders"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Folders) != 2 {
+		t.Fatalf("expected 2 folders, got %+v", listed.Folders)
+	}
+	if rr := doRequest(mux, "POST", "/api/folders", token, `{"name":"  "}`); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for blank name, got %d", rr.Code)
+	}
+	if rr := doRequest(mux, "POST", "/api/folders", token, `{"name":"x","parentId":9999}`); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown parent, got %d", rr.Code)
+	}
+
+	// Upload a document, move it into the subfolder, then back to root.
+	created := uploadFile(t, mux, token, "w2.pdf", "pdf-bytes")
+	if created.FolderID != nil {
+		t.Fatalf("expected upload to start in root, got folder %v", created.FolderID)
+	}
+
+	rr = doRequest(mux, "PATCH", fmt.Sprintf("/api/files/%d", created.ID), token, fmt.Sprintf(`{"folderId":%d}`, sub.Folder.ID))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var moved struct {
+		File File `json:"file"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &moved); err != nil {
+		t.Fatal(err)
+	}
+	if moved.File.FolderID == nil || *moved.File.FolderID != sub.Folder.ID {
+		t.Fatalf("expected file in folder %d, got %+v", sub.Folder.ID, moved.File)
+	}
+
+	rr = doRequest(mux, "PATCH", fmt.Sprintf("/api/files/%d", created.ID), token, `{"folderId":null}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 moving to root, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// Deleting the root folder removes both folders; the file survives in root.
+	if rr := doRequest(mux, "DELETE", fmt.Sprintf("/api/folders/%d", root.Folder.ID), token, ""); rr.Code != http.StatusNoContent {
+		t.Fatalf("expected 204, got %d: %s", rr.Code, rr.Body.String())
+	}
+	rr = doRequest(mux, "GET", "/api/folders", token, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Folders) != 0 {
+		t.Fatalf("expected folders deleted, got %+v", listed.Folders)
+	}
+	if rr := doRequest(mux, "GET", fmt.Sprintf("/api/files/%d/content", created.ID), token, ""); rr.Code != http.StatusOK || rr.Body.String() != "pdf-bytes" {
+		t.Fatalf("file bytes should survive folder delete: %d %q", rr.Code, rr.Body.String())
+	}
+
+	// Deleting a folder that does not exist (or belongs to someone else) is 404.
+	if rr := doRequest(mux, "DELETE", "/api/folders/9999", token, ""); rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", rr.Code)
+	}
+}
+
+func TestFoldersAreUserScoped(t *testing.T) {
+	authStore, _, mux := newTestServer(t)
+	if _, err := authStore.Register("admin", "password123", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authStore.Register("bob", "password123", &auth.User{ID: 1, Username: "admin", IsAdmin: true}); err != nil {
+		t.Fatal(err)
+	}
+	adminToken, _, err := authStore.Login("admin", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobToken, _, err := authStore.Login("bob", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rr := doRequest(mux, "POST", "/api/folders", adminToken, `{"name":"Private"}`)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", rr.Code)
+	}
+	var root struct {
+		Folder Folder `json:"folder"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &root); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bob does not see admin's folder and cannot use it as a parent or target.
+	rr = doRequest(mux, "GET", "/api/folders", bobToken, "")
+	if rr.Code != http.StatusOK || strings.Contains(rr.Body.String(), "Private") {
+		t.Fatalf("bob's folder list leaked admin's folder: %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := doRequest(mux, "POST", "/api/folders", bobToken, fmt.Sprintf(`{"name":"x","parentId":%d}`, root.Folder.ID)); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 creating under admin's folder, got %d", rr.Code)
+	}
+
+	bobFile := uploadFile(t, mux, bobToken, "bob.txt", "bob-data")
+	if rr := doRequest(mux, "PATCH", fmt.Sprintf("/api/files/%d", bobFile.ID), bobToken, fmt.Sprintf(`{"folderId":%d}`, root.Folder.ID)); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 moving into admin's folder, got %d", rr.Code)
+	}
+	if rr := doRequest(mux, "DELETE", fmt.Sprintf("/api/folders/%d", root.Folder.ID), bobToken, ""); rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 deleting admin's folder, got %d", rr.Code)
+	}
+
+	// Every folder route requires auth.
+	if rr := doRequest(mux, "GET", "/api/folders", "", ""); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", rr.Code)
+	}
+}
+
 func TestUploadRejectsMissingFileField(t *testing.T) {
 	authStore, _, mux := newTestServer(t)
 	if _, err := authStore.Register("admin", "password123", nil); err != nil {

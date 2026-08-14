@@ -1,8 +1,11 @@
 import { Ionicons } from "@expo/vector-icons";
 import { createBottomTabNavigator } from "@react-navigation/bottom-tabs";
 import { NavigationContainer } from "@react-navigation/native";
+import * as DocumentPicker from "expo-document-picker";
+import { File, Paths } from "expo-file-system";
 import * as ImagePicker from "expo-image-picker";
 import * as MediaLibrary from "expo-media-library";
+import * as Sharing from "expo-sharing";
 import { StatusBar } from "expo-status-bar";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -12,6 +15,7 @@ import {
   Image,
   ImageSourcePropType,
   KeyboardAvoidingView,
+  Linking,
   Modal,
   PanResponder,
   Platform,
@@ -33,20 +37,26 @@ import {
   BackupJob,
   BackupJobWithItems,
   createBackup,
+  createFolder,
   deleteFile,
+  deleteFolder,
   deleteUser,
+  DrivesResult,
   fileContentUrl,
   fileThumbnailUrl,
+  Folder,
   getBackup,
   getBootstrapState,
   getDrives,
   getFileHash,
   listBackups,
   listFiles,
+  listFolders,
   listUsers,
   login,
   logout,
   me,
+  moveFile,
   register,
   resetUserData,
   setDriveMode,
@@ -245,14 +255,114 @@ function AuthScreen({
   );
 }
 
-function HomeScreen({
+function DashboardScreen({
   user,
+  token,
   onLogout
 }: {
   user: AuthUser;
+  token: string;
   onLogout: () => Promise<void>;
 }) {
   const [busy, setBusy] = useState(false);
+  const [drives, setDrives] = useState<DrivesResult | null>(null);
+  const [drivesLoading, setDrivesLoading] = useState(true);
+  const [storageUsed, setStorageUsed] = useState(0);
+  const [fileCount, setFileCount] = useState(0);
+  const [jobs, setJobs] = useState<BackupJob[]>([]);
+  const [jobsLoading, setJobsLoading] = useState(true);
+  const [creating, setCreating] = useState(false);
+  const [selectedJob, setSelectedJob] = useState<BackupJobWithItems | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([getDrives(token), listFiles(token), listBackups(token)])
+      .then(([driveResult, filesResult, backupsResult]) => {
+        if (cancelled) {
+          return;
+        }
+        setDrives(driveResult);
+        const files = filesResult.files ?? [];
+        setStorageUsed(files.reduce((sum, file) => sum + file.size, 0));
+        setFileCount(files.length);
+        setJobs(backupsResult.jobs ?? []);
+      })
+      .catch((error) =>
+        Alert.alert(
+          "Could not load dashboard",
+          error instanceof Error ? error.message : "Try again."
+        )
+      )
+      .finally(() => {
+        if (!cancelled) {
+          setDrivesLoading(false);
+          setJobsLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [token]);
+
+  async function refreshJobs() {
+    const response = await listBackups(token);
+    setJobs(response.jobs ?? []);
+  }
+
+  async function startBackup() {
+    setCreating(true);
+    try {
+      // Back up every stored file: the worker verifies each against its
+      // SHA-256 digest, so a completed job means the stored bytes are intact.
+      const filesResponse = await listFiles(token);
+      const items = (filesResponse.files ?? []).map((file) => ({
+        name: file.name,
+        size: file.size,
+        fileId: file.id
+      }));
+      if (items.length === 0) {
+        Alert.alert("Nothing to back up", "Upload some photos first, then start a backup.");
+        return;
+      }
+      await createBackup(token, `Backup ${new Date().toLocaleString()}`, items);
+      await refreshJobs();
+    } catch (error) {
+      Alert.alert("Could not start backup", error instanceof Error ? error.message : "Try again.");
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  async function openJob(job: BackupJob) {
+    try {
+      const detail = await getBackup(token, job.id);
+      setSelectedJob(detail);
+    } catch (error) {
+      Alert.alert("Could not load backup", error instanceof Error ? error.message : "Try again.");
+    }
+  }
+
+  function jobStatusColor(status: string) {
+    switch (status) {
+      case "completed":
+        return "#16a34a";
+      case "failed":
+        return "#dc2626";
+      case "running":
+      case "queued":
+        return "#0f766e";
+      default:
+        return "#64748b";
+    }
+  }
+
+  function progressLabel(job: BackupJob) {
+    const { total, completed, failed } = job.counts;
+    if (total === 0) {
+      return "No items";
+    }
+    return `${completed}/${total} done${failed > 0 ? ` · ${failed} failed` : ""}`;
+  }
 
   async function submitLogout() {
     setBusy(true);
@@ -265,30 +375,219 @@ function HomeScreen({
     }
   }
 
+  const quotaBytes = user.storageQuotaMB > 0 ? user.storageQuotaMB * 1024 * 1024 : 0;
+  const usedFraction = quotaBytes > 0 ? Math.min(storageUsed / quotaBytes, 1) : 0;
+  const percentUsed = Math.round(usedFraction * 100);
+  const nearFull = quotaBytes > 0 && usedFraction >= 0.9;
+
   return (
-    <View style={styles.home}>
-      <View>
-        <Text style={styles.brand}>BitBites</Text>
-        <Text style={styles.subtitle}>Signed in as {user.username}</Text>
+    <View style={styles.galleryRoot}>
+      <ScrollView
+        contentContainerStyle={styles.galleryContent}
+        refreshControl={
+          <RefreshControl
+            onRefresh={async () => {
+              try {
+                const [driveResult, filesResult, backupsResult] = await Promise.all([
+                  getDrives(token),
+                  listFiles(token),
+                  listBackups(token)
+                ]);
+                setDrives(driveResult);
+                const files = filesResult.files ?? [];
+                setStorageUsed(files.reduce((sum, file) => sum + file.size, 0));
+                setFileCount(files.length);
+                setJobs(backupsResult.jobs ?? []);
+              } catch (error) {
+                Alert.alert("Refresh failed", error instanceof Error ? error.message : "Try again.");
+              }
+            }}
+            refreshing={drivesLoading || jobsLoading}
+            tintColor="#0f766e"
+          />
+        }
+        style={styles.galleryScroll}
+      >
+        <View style={styles.galleryHeader}>
+          <View>
+            <Text style={styles.adminTitle}>Dashboard</Text>
+            <Text style={styles.gallerySubtitle}>Signed in as {user.username}</Text>
+          </View>
+          <View style={styles.headerActions}>
+            <View style={styles.roleBadge}>
+              <Text style={styles.roleBadgeText}>{user.isAdmin ? "Admin" : "Standard"}</Text>
+            </View>
+            <Pressable
+              disabled={creating}
+              onPress={startBackup}
+              style={({ pressed }) => [
+                styles.primaryButton,
+                styles.smallButton,
+                styles.headerButton,
+                pressed && styles.pressed,
+                creating && styles.disabled
+              ]}
+            >
+              <Text style={styles.primaryText}>{creating ? "Starting..." : "Back up now"}</Text>
+            </Pressable>
+          </View>
+        </View>
+
+      <View style={styles.statusPanel}>
+        <View style={styles.storageHeader}>
+          <Text style={styles.panelTitle}>RAID mechanism</Text>
+          {drives ? (
+            <Text style={styles.storagePercent}>
+              {drives.mode === "mirror" ? "Mirror" : "Independent"}
+            </Text>
+          ) : null}
+        </View>
+        <Text style={styles.panelBody}>
+          {drives?.mode === "mirror"
+            ? "Every upload is written to every drive, so either card can serve the stored bytes (RAID 1-style redundancy)."
+            : drives?.mode === "independent"
+              ? "Uploads are spread across the drives for maximum capacity (JBOD-style, no redundancy)."
+              : "Storage mode is loading…"}
+        </Text>
+        {drivesLoading ? (
+          <ActivityIndicator color="#0f766e" style={styles.userLoading} />
+        ) : drives ? (
+          drives.drives.map((drive) => (
+            <View key={drive.id} style={styles.driveRow}>
+              <View style={styles.userInfo}>
+                <Text style={styles.userName}>Drive {drive.id}</Text>
+                <Text numberOfLines={1} style={styles.userRole}>{drive.path}</Text>
+              </View>
+              <View
+                style={[
+                  styles.driveStatus,
+                  drive.online ? styles.driveOnline : styles.driveOffline
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.driveStatusText,
+                    drive.online
+                      ? styles.driveStatusTextOnline
+                      : styles.driveStatusTextOffline
+                  ]}
+                >
+                  {drive.online ? "Online" : "Offline"}
+                </Text>
+              </View>
+            </View>
+          ))
+        ) : null}
       </View>
 
       <View style={styles.statusPanel}>
-        <Text style={styles.panelTitle}>Auth milestone ready</Text>
-        <Text style={styles.panelBody}>
-          Your session token is active. Backup, gallery, documents, and music screens can now build on this login state.
+        <View style={styles.storageHeader}>
+          <Text style={styles.panelTitle}>Memory details</Text>
+          <Text style={styles.storagePercent}>{quotaBytes > 0 ? `${percentUsed}%` : ""}</Text>
+        </View>
+        <View style={styles.storageBarTrack}>
+          <View
+            style={[
+              styles.storageBarFill,
+              { width: `${Math.max(usedFraction * 100, storageUsed > 0 ? 2 : 0)}%` },
+              nearFull && styles.storageBarFillFull
+            ]}
+          />
+        </View>
+        <Text style={styles.storageCaption}>
+          {quotaBytes > 0
+            ? `${formatBytes(storageUsed)} of ${formatBytes(quotaBytes)} used`
+            : `${formatBytes(storageUsed)} used · unlimited quota`}
         </Text>
-        <Text style={styles.role}>{user.isAdmin ? "Admin account" : "Standard account"}</Text>
+        <Text style={styles.homeMeta}>
+          {drives
+            ? `${drives.drives.length} storage ${drives.drives.length === 1 ? "drive" : "drives"}`
+            : "Storage drives unknown"}{" "}
+          · {fileCount} backed-up {fileCount === 1 ? "file" : "files"}
+        </Text>
       </View>
 
-      <View style={styles.homeActions}>
-        <Pressable
-          disabled={busy}
-          onPress={submitLogout}
-          style={({ pressed }) => [styles.secondaryButton, pressed && styles.pressed, busy && styles.disabled]}
-        >
-          <Text style={styles.secondaryText}>{busy ? "Logging out..." : "Log Out"}</Text>
-        </Pressable>
+      <View style={styles.statusPanel}>
+        <Text style={styles.panelTitle}>Backup jobs ({jobs.length})</Text>
+        {jobsLoading ? (
+          <ActivityIndicator color="#0f766e" style={styles.userLoading} />
+        ) : jobs.length === 0 ? (
+          <Text style={styles.panelBody}>
+            No backup jobs yet. Tap “Back up now” to verify your stored files.
+          </Text>
+        ) : (
+          jobs.map((job) => (
+            <Pressable
+              key={job.id}
+              onPress={() => openJob(job)}
+              style={({ pressed }) => [styles.jobRow, pressed && styles.pressed]}
+            >
+              <View style={styles.userInfo}>
+                <Text numberOfLines={1} style={styles.userName}>{job.name}</Text>
+                <Text style={styles.userRole}>
+                  {new Date(job.createdAt).toLocaleString()} · {progressLabel(job)}
+                </Text>
+              </View>
+              <View style={styles.jobBadge}>
+                <Text style={[styles.jobBadgeText, { color: jobStatusColor(job.status) }]}>
+                  {job.status}
+                </Text>
+              </View>
+            </Pressable>
+          ))
+        )}
       </View>
+
+      <Pressable
+        disabled={busy}
+        onPress={submitLogout}
+        style={({ pressed }) => [styles.secondaryButton, pressed && styles.pressed, busy && styles.disabled]}
+      >
+        <Text style={styles.secondaryText}>{busy ? "Logging out..." : "Log Out"}</Text>
+      </Pressable>
+      </ScrollView>
+
+      <Modal
+        animationType="slide"
+        onRequestClose={() => setSelectedJob(null)}
+        transparent
+        visible={selectedJob !== null}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+          style={styles.modalOverlay}
+        >
+          <View style={[styles.modalCard, styles.jobModalCard]}>
+            <Text style={styles.modalTitle}>{selectedJob?.job.name}</Text>
+            <Text style={styles.hintText}>
+              Status: {selectedJob?.job.status} ·{" "}
+              {progressLabel(
+                selectedJob?.job ??
+                  ({ counts: { total: 0, pending: 0, processing: 0, completed: 0, failed: 0 } } as BackupJob)
+              )}
+            </Text>
+            <ScrollView style={styles.jobItemList}>
+              {(selectedJob?.items ?? []).map((item) => (
+                <View key={item.id} style={styles.jobItemRow}>
+                  <View style={styles.userInfo}>
+                    <Text numberOfLines={1} style={styles.userName}>{item.name}</Text>
+                    {item.error ? <Text style={styles.jobItemError}>{item.error}</Text> : null}
+                  </View>
+                  <Text style={[styles.jobItemStatus, { color: jobStatusColor(item.status) }]}>
+                    {item.status}
+                  </Text>
+                </View>
+              ))}
+            </ScrollView>
+            <Pressable
+              onPress={() => setSelectedJob(null)}
+              style={({ pressed }) => [styles.secondaryButton, pressed && styles.pressed]}
+            >
+              <Text style={styles.secondaryText}>Close</Text>
+            </Pressable>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
     </View>
   );
 }
@@ -365,6 +664,13 @@ function useSyncScheduler(token: string) {
 
 const Tab = createBottomTabNavigator();
 
+// The tab navigator hides its header, so screens otherwise draw under the
+// status bar (clock, battery, network indicators). ScreenShell applies the top
+// safe-area inset so content starts below the system UI.
+function ScreenShell({ children }: { children: React.ReactNode }) {
+  return <SafeAreaView edges={["top"]} style={styles.safeArea}>{children}</SafeAreaView>;
+}
+
 function MainTabs({
   user,
   token,
@@ -377,6 +683,7 @@ function MainTabs({
   useSyncScheduler(token);
   return (
     <Tab.Navigator
+      initialRouteName="Gallery"
       screenOptions={{
         headerShown: false,
         tabBarActiveTintColor: "#0f766e",
@@ -388,12 +695,16 @@ function MainTabs({
       }}
     >
       <Tab.Screen
-        name="Home"
+        name="Dashboard"
         options={{
           tabBarIcon: ({ color, size }) => <Ionicons name="home" color={color} size={size} />
         }}
       >
-        {() => <HomeScreen user={user} onLogout={onLogout} />}
+        {() => (
+          <ScreenShell>
+            <DashboardScreen user={user} token={token} onLogout={onLogout} />
+          </ScreenShell>
+        )}
       </Tab.Screen>
       <Tab.Screen
         name="Gallery"
@@ -401,15 +712,11 @@ function MainTabs({
           tabBarIcon: ({ color, size }) => <Ionicons name="images" color={color} size={size} />
         }}
       >
-        {() => <GalleryScreen user={user} token={token} />}
-      </Tab.Screen>
-      <Tab.Screen
-        name="Backups"
-        options={{
-          tabBarIcon: ({ color, size }) => <Ionicons name="cloud-upload" color={color} size={size} />
-        }}
-      >
-        {() => <BackupsScreen user={user} token={token} />}
+        {() => (
+          <ScreenShell>
+            <GalleryScreen user={user} token={token} />
+          </ScreenShell>
+        )}
       </Tab.Screen>
       <Tab.Screen
         name="Documents"
@@ -417,7 +724,11 @@ function MainTabs({
           tabBarIcon: ({ color, size }) => <Ionicons name="document-text" color={color} size={size} />
         }}
       >
-        {() => <DocumentsScreen user={user} />}
+        {() => (
+          <ScreenShell>
+            <DocumentsScreen user={user} token={token} />
+          </ScreenShell>
+        )}
       </Tab.Screen>
       <Tab.Screen
         name="Music"
@@ -425,7 +736,11 @@ function MainTabs({
           tabBarIcon: ({ color, size }) => <Ionicons name="musical-notes" color={color} size={size} />
         }}
       >
-        {() => <MusicScreen user={user} />}
+        {() => (
+          <ScreenShell>
+            <MusicScreen user={user} />
+          </ScreenShell>
+        )}
       </Tab.Screen>
       <Tab.Screen
         name="Settings"
@@ -433,7 +748,11 @@ function MainTabs({
           tabBarIcon: ({ color, size }) => <Ionicons name="settings" color={color} size={size} />
         }}
       >
-        {() => <SettingsScreen user={user} />}
+        {() => (
+          <ScreenShell>
+            <SettingsScreen user={user} />
+          </ScreenShell>
+        )}
       </Tab.Screen>
       {user.isAdmin ? (
         <Tab.Screen
@@ -444,7 +763,11 @@ function MainTabs({
             )
           }}
         >
-          {() => <AdminScreen token={token} currentUser={user} />}
+          {() => (
+            <ScreenShell>
+              <AdminScreen token={token} currentUser={user} />
+            </ScreenShell>
+          )}
         </Tab.Screen>
       ) : null}
     </Tab.Navigator>
@@ -1316,102 +1639,236 @@ function PhotoViewer({
   );
 }
 
-function BackupsScreen({ user, token }: { user: AuthUser; token: string }) {
-  const [jobs, setJobs] = useState<BackupJob[]>([]);
+function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
+  const [folders, setFolders] = useState<Folder[]>([]);
+  const [files, setFiles] = useState<BackedUpFile[]>([]);
   const [loading, setLoading] = useState(true);
-  const [creating, setCreating] = useState(false);
-  const [selectedJob, setSelectedJob] = useState<BackupJobWithItems | null>(null);
-  const [settings, setSettings] = useState<SyncSettings>(DEFAULT_SYNC_SETTINGS);
-  const [savingSettings, setSavingSettings] = useState(false);
-  const [lastSyncLabel, setLastSyncLabel] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [openingId, setOpeningId] = useState<number | null>(null);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
+  const [folderModal, setFolderModal] = useState(false);
+  const [folderName, setFolderName] = useState("");
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  // stack of {id, name} for the folders the user has drilled into; empty = root.
+  const [stack, setStack] = useState<{ id: number; name: string }[]>([]);
 
   async function refresh() {
-    const response = await listBackups(token);
-    setJobs(response.jobs ?? []);
+    const [foldersResponse, filesResponse] = await Promise.all([
+      listFolders(token),
+      listFiles(token)
+    ]);
+    setFolders(foldersResponse.folders ?? []);
+    setFiles(filesResponse.files ?? []);
   }
 
   useEffect(() => {
-    Promise.all([refresh(), loadSyncSettings()])
-      .then(([, saved]) => {
-        setSettings(saved);
-        return getLastSyncStart();
-      })
-      .then((last) => {
-        if (last) {
-          setLastSyncLabel(new Date(last).toLocaleString());
-        }
-      })
+    refresh()
       .catch((error) =>
-        Alert.alert("Could not load backups", error instanceof Error ? error.message : "Try again.")
+        Alert.alert("Could not load documents", error instanceof Error ? error.message : "Try again.")
       )
       .finally(() => setLoading(false));
   }, [token]);
 
-  async function startBackup() {
-    setCreating(true);
+  const currentFolderId = stack.length > 0 ? stack[stack.length - 1].id : null;
+  const isDocument = (file: BackedUpFile) => !file.contentType.startsWith("image/");
+  // listFiles is newest-first, so the most recent documents come straight off the top.
+  const recentDocuments = files.filter(isDocument).slice(0, 10);
+  const childFolders = folders.filter(
+    (folder) => (folder.parentId ?? null) === currentFolderId
+  );
+  const folderDocuments = files.filter(
+    (file) => isDocument(file) && (file.folderId ?? null) === currentFolderId
+  );
+
+  function enterFolder(folder: Folder) {
+    setStack((prev) => [...prev, { id: folder.id, name: folder.name }]);
+  }
+
+  async function addDocuments() {
+    setUploading(true);
     try {
-      // Back up every stored file: the worker verifies each against its
-      // SHA-256 digest, so a completed job means the stored bytes are intact.
-      const filesResponse = await listFiles(token);
-      const items = (filesResponse.files ?? []).map((file) => ({
-        name: file.name,
-        size: file.size,
-        fileId: file.id
-      }));
-      if (items.length === 0) {
-        Alert.alert("Nothing to back up", "Upload some photos first, then start a backup.");
+      const result = await DocumentPicker.getDocumentAsync({
+        copyToCacheDirectory: true,
+        multiple: true
+      });
+      if (result.canceled || result.assets.length === 0) {
         return;
       }
-      await createBackup(token, `Backup ${new Date().toLocaleString()}`, items);
+      let failed = 0;
+      for (const asset of result.assets) {
+        try {
+          const name = asset.name ?? `document-${Date.now()}`;
+          const created = await uploadFile(token, {
+            uri: asset.uri,
+            name,
+            mimeType: asset.mimeType ?? "application/octet-stream"
+          });
+          // Drop the document into the folder the user is currently viewing.
+          if (currentFolderId !== null) {
+            await moveFile(token, created.file.id, currentFolderId);
+          }
+        } catch {
+          failed += 1;
+        }
+      }
+      await refresh();
+      if (failed > 0) {
+        Alert.alert(
+          "Some uploads failed",
+          `${failed} of ${result.assets.length} selected documents could not be uploaded.`
+        );
+      }
+    } catch (error) {
+      Alert.alert(
+        "Could not open document picker",
+        error instanceof Error ? error.message : "Try again."
+      );
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function openDocument(file: BackedUpFile) {
+    setOpeningId(file.id);
+    try {
+      const url = `${fileContentUrl(file.id)}?token=${encodeURIComponent(token)}`;
+      if (Platform.OS === "web") {
+        await Linking.openURL(url);
+        return;
+      }
+      // Download to the app cache, then hand the file to the OS so the user
+      // can open it in whatever app handles the type (PDF viewer, Files, …).
+      // idempotent overwrites the cached copy from a previous open, so the
+      // same document can be opened again without a "destination exists" error.
+      const download = await File.downloadFileAsync(
+        url,
+        new File(Paths.cache, sanitizeFileName(file.name)),
+        { idempotent: true }
+      );
+      if (!(await Sharing.isAvailableAsync())) {
+        Alert.alert("No app available", "No app on this device can open this file type.");
+        return;
+      }
+      await Sharing.shareAsync(download.uri, {
+        mimeType: file.contentType,
+        dialogTitle: `Open ${file.name}`
+      });
+    } catch (error) {
+      Alert.alert(
+        "Could not open document",
+        error instanceof Error ? error.message : "Try again."
+      );
+    } finally {
+      setOpeningId(null);
+    }
+  }
+
+  function confirmDeleteFolder(folder: Folder) {
+    Alert.alert(
+      "Delete folder",
+      `Delete "${folder.name}" and its subfolders? Files inside move back to the root folder.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        { text: "Delete", style: "destructive", onPress: () => removeFolder(folder) }
+      ]
+    );
+  }
+
+  async function removeFolder(folder: Folder) {
+    setDeletingId(folder.id);
+    try {
+      await deleteFolder(token, folder.id);
       await refresh();
     } catch (error) {
-      Alert.alert("Could not start backup", error instanceof Error ? error.message : "Try again.");
+      Alert.alert(
+        "Could not delete folder",
+        error instanceof Error ? error.message : "Try again."
+      );
     } finally {
-      setCreating(false);
+      setDeletingId(null);
     }
   }
 
-  async function openJob(job: BackupJob) {
-    try {
-      const detail = await getBackup(token, job.id);
-      setSelectedJob(detail);
-    } catch (error) {
-      Alert.alert("Could not load backup", error instanceof Error ? error.message : "Try again.");
-    }
+  function confirmDeleteDocument(file: BackedUpFile) {
+    Alert.alert("Delete document", `Remove "${file.name}" from the server?`, [
+      { text: "Cancel", style: "cancel" },
+      { text: "Delete", style: "destructive", onPress: () => removeDocument(file) }
+    ]);
   }
 
-  async function saveSettings() {
-    setSavingSettings(true);
+  async function removeDocument(file: BackedUpFile) {
+    setDeletingId(file.id);
     try {
-      await saveSyncSettings(settings);
-      Alert.alert("Sync settings saved", "The schedule is applied while the app is open.");
+      await deleteFile(token, file.id);
+      await refresh();
     } catch (error) {
-      Alert.alert("Could not save settings", error instanceof Error ? error.message : "Try again.");
+      Alert.alert(
+        "Could not delete document",
+        error instanceof Error ? error.message : "Try again."
+      );
     } finally {
-      setSavingSettings(false);
+      setDeletingId(null);
     }
   }
 
-  function jobStatusColor(status: string) {
-    switch (status) {
-      case "completed":
-        return "#16a34a";
-      case "failed":
-        return "#dc2626";
-      case "running":
-      case "queued":
-        return "#0f766e";
-      default:
-        return "#64748b";
+  async function createNewFolder() {
+    const name = folderName.trim();
+    if (!name) {
+      return;
+    }
+    setCreatingFolder(true);
+    try {
+      await createFolder(token, name, currentFolderId);
+      setFolderName("");
+      setFolderModal(false);
+      await refresh();
+    } catch (error) {
+      Alert.alert(
+        "Could not create folder",
+        error instanceof Error ? error.message : "Try again."
+      );
+    } finally {
+      setCreatingFolder(false);
     }
   }
 
-  function progressLabel(job: BackupJob) {
-    const { total, completed, failed } = job.counts;
-    if (total === 0) {
-      return "No items";
-    }
-    return `${completed}/${total} done${failed > 0 ? ` · ${failed} failed` : ""}`;
+  function renderDocumentRow(file: BackedUpFile) {
+    return (
+      <View key={file.id} style={styles.docRow}>
+        <Pressable
+          onPress={() => openDocument(file)}
+          style={({ pressed }) => [styles.docMain, pressed && styles.pressed]}
+        >
+          <Ionicons name="document-text" color="#0f766e" size={20} />
+          <View style={styles.userInfo}>
+            <Text numberOfLines={1} style={styles.userName}>{file.name}</Text>
+            <Text style={styles.userRole}>
+              {new Date(file.createdAt).toLocaleDateString()} · {formatBytes(file.size)}
+            </Text>
+          </View>
+        </Pressable>
+        <View style={styles.docActions}>
+          <Pressable
+            disabled={openingId === file.id}
+            onPress={() => openDocument(file)}
+            style={({ pressed }) => [styles.editButton, pressed && styles.pressed]}
+          >
+            {openingId === file.id ? (
+              <ActivityIndicator color="#0f766e" size="small" />
+            ) : (
+              <Text style={styles.editText}>Open</Text>
+            )}
+          </Pressable>
+          <Pressable
+            disabled={deletingId === file.id}
+            onPress={() => confirmDeleteDocument(file)}
+            style={({ pressed }) => [styles.deleteButton, pressed && styles.pressed]}
+          >
+            <Text style={styles.deleteText}>Delete</Text>
+          </Pressable>
+        </View>
+      </View>
+    );
   }
 
   return (
@@ -1435,24 +1892,237 @@ function BackupsScreen({ user, token }: { user: AuthUser; token: string }) {
       >
         <View style={styles.galleryHeader}>
           <View>
-            <Text style={styles.adminTitle}>Backups</Text>
+            <Text style={styles.adminTitle}>Documents</Text>
             <Text style={styles.gallerySubtitle}>Signed in as {user.username}</Text>
           </View>
-          <Pressable
-            disabled={creating}
-            onPress={startBackup}
-            style={({ pressed }) => [styles.primaryButton, styles.smallButton, pressed && styles.pressed, creating && styles.disabled]}
-          >
-            <Text style={styles.primaryText}>{creating ? "Starting..." : "Back up now"}</Text>
-          </Pressable>
+          <View style={styles.headerActions}>
+            <Pressable
+              disabled={uploading}
+              onPress={addDocuments}
+              style={({ pressed }) => [
+                styles.primaryButton,
+                styles.smallButton,
+                styles.headerButton,
+                pressed && styles.pressed,
+                uploading && styles.disabled
+              ]}
+            >
+              <Text style={styles.primaryText}>{uploading ? "Uploading..." : "Add"}</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => setFolderModal(true)}
+              style={({ pressed }) => [
+                styles.secondaryButton,
+                styles.smallButton,
+                styles.headerButton,
+                pressed && styles.pressed
+              ]}
+            >
+              <Text style={styles.secondaryText}>New Folder</Text>
+            </Pressable>
+          </View>
         </View>
 
         <View style={styles.statusPanel}>
-          <Text style={styles.panelTitle}>Sync schedule</Text>
+          <Text style={styles.panelTitle}>
+            Folders · {stack.length > 0 ? stack[stack.length - 1].name : "Root"}
+          </Text>
+          <View style={styles.breadcrumbRow}>
+            <Pressable onPress={() => setStack([])}>
+              <Text style={styles.breadcrumbLink}>Root</Text>
+            </Pressable>
+            {stack.map((item, index) => (
+              <Pressable key={item.id} onPress={() => setStack(stack.slice(0, index + 1))}>
+                <Text style={styles.breadcrumbLink}> / {item.name}</Text>
+              </Pressable>
+            ))}
+          </View>
+          {loading ? (
+            <ActivityIndicator color="#0f766e" style={styles.userLoading} />
+          ) : childFolders.length === 0 && folderDocuments.length === 0 ? (
+            <Text style={styles.panelBody}>
+              This folder is empty. Use “New Folder” to organize, or “Add” to back up a document
+              here.
+            </Text>
+          ) : (
+            <>
+              {childFolders.map((folder) => (
+                <View key={folder.id} style={styles.docRow}>
+                  <Pressable
+                    onPress={() => enterFolder(folder)}
+                    style={({ pressed }) => [styles.docMain, pressed && styles.pressed]}
+                  >
+                    <Ionicons name="folder" color="#d97706" size={22} />
+                    <View style={styles.userInfo}>
+                      <Text numberOfLines={1} style={styles.userName}>{folder.name}</Text>
+                      <Text style={styles.userRole}>Folder</Text>
+                    </View>
+                  </Pressable>
+                  <Pressable
+                    disabled={deletingId === folder.id}
+                    onPress={() => confirmDeleteFolder(folder)}
+                    style={({ pressed }) => [styles.deleteButton, pressed && styles.pressed]}
+                  >
+                    <Text style={styles.deleteText}>Delete</Text>
+                  </Pressable>
+                </View>
+              ))}
+              {folderDocuments.map((file) => renderDocumentRow(file))}
+            </>
+          )}
+        </View>
+
+        <View style={styles.statusPanel}>
+          <Text style={styles.panelTitle}>Recent documents</Text>
+          {loading ? (
+            <ActivityIndicator color="#0f766e" style={styles.userLoading} />
+          ) : recentDocuments.length === 0 ? (
+            <Text style={styles.panelBody}>
+              No documents backed up yet. Tap “Add” to back up a file from this device.
+            </Text>
+          ) : (
+            recentDocuments.map((file) => renderDocumentRow(file))
+          )}
+        </View>
+      </ScrollView>
+
+      <Modal
+        animationType="slide"
+        onRequestClose={() => setFolderModal(false)}
+        transparent
+        visible={folderModal}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+          style={styles.modalOverlay}
+        >
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>
+              New folder{currentFolderId !== null ? ` in ${stack[stack.length - 1].name}` : ""}
+            </Text>
+            <Text style={styles.label}>Folder name</Text>
+            <TextInput
+              autoFocus
+              onChangeText={setFolderName}
+              onSubmitEditing={createNewFolder}
+              placeholder="e.g. Taxes 2026"
+              placeholderTextColor="#94a3b8"
+              style={styles.input}
+              value={folderName}
+            />
+            <View style={styles.modalActions}>
+              <Pressable
+                disabled={creatingFolder}
+                onPress={() => setFolderModal(false)}
+                style={({ pressed }) => [
+                  styles.secondaryButton,
+                  styles.modalSecondary,
+                  pressed && styles.pressed,
+                  creatingFolder && styles.disabled
+                ]}
+              >
+                <Text style={styles.secondaryText}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                disabled={creatingFolder || !folderName.trim()}
+                onPress={createNewFolder}
+                style={({ pressed }) => [
+                  styles.primaryButton,
+                  styles.modalPrimary,
+                  pressed && styles.pressed,
+                  (creatingFolder || !folderName.trim()) && styles.disabled
+                ]}
+              >
+                <Text style={styles.primaryText}>
+                  {creatingFolder ? "Creating..." : "Create Folder"}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+    </View>
+  );
+}
+
+// sanitizeFileName keeps a downloaded document's name safe to use as a cache
+// file name on every platform.
+function sanitizeFileName(name: string) {
+  return name.replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+function MusicScreen({ user }: { user: AuthUser }) {
+  return (
+    <View style={styles.placeholderWrap}>
+      <Text style={styles.adminTitle}>Music</Text>
+      <Text style={styles.subtitle}>Signed in as {user.username}</Text>
+
+      <View style={styles.statusPanel}>
+        <Text style={styles.panelTitle}>Coming soon</Text>
+        <Text style={styles.panelBody}>
+          Music and audio backed up on this device will appear here.
+        </Text>
+      </View>
+    </View>
+  );
+}
+
+function SettingsScreen({ user }: { user: AuthUser }) {
+  const [settings, setSettings] = useState<SyncSettings>(DEFAULT_SYNC_SETTINGS);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [lastSyncLabel, setLastSyncLabel] = useState<string | null>(null);
+
+  useEffect(() => {
+    loadSyncSettings()
+      .then((saved) => {
+        setSettings(saved);
+        return getLastSyncStart();
+      })
+      .then((last) => {
+        if (last) {
+          setLastSyncLabel(new Date(last).toLocaleString());
+        }
+      })
+      .catch((error) =>
+        Alert.alert("Could not load settings", error instanceof Error ? error.message : "Try again.")
+      );
+  }, []);
+
+  async function saveSettings() {
+    setSavingSettings(true);
+    try {
+      await saveSyncSettings(settings);
+      Alert.alert("Sync settings saved", "The schedule is applied while the app is open.");
+    } catch (error) {
+      Alert.alert("Could not save settings", error instanceof Error ? error.message : "Try again.");
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  return (
+    <View style={styles.galleryRoot}>
+      <ScrollView contentContainerStyle={styles.galleryContent} style={styles.galleryScroll}>
+        <View style={styles.galleryHeader}>
+          <View>
+            <Text style={styles.adminTitle}>Settings</Text>
+            <Text style={styles.gallerySubtitle}>Signed in as {user.username}</Text>
+          </View>
+        </View>
+
+        <View style={styles.statusPanel}>
+          <Text style={styles.panelTitle}>Account</Text>
+          <Text style={styles.panelBody}>Username: {user.username}</Text>
+          <Text style={styles.panelBody}>Role: {user.isAdmin ? "Admin" : "Standard"}</Text>
           <Text style={styles.panelBody}>
-            {settings.enabled
-              ? `Sync runs for ${settings.durationMinutes} min every ${settings.intervalMinutes} min while the app is open.`
-              : "Automatic sync is off. Turn it on to upload not-yet-backed-up photos on a schedule."}
+            Storage quota: {user.storageQuotaMB > 0 ? `${user.storageQuotaMB} MB` : "Unlimited"}
+          </Text>
+        </View>
+
+        <View style={styles.statusPanel}>
+          <Text style={styles.panelTitle}>System</Text>
+          <Text style={styles.panelBody}>
+            Automatic sync backs up not-yet-backed-up photos on a schedule while the app is open.
           </Text>
           <View style={styles.switchRow}>
             <Text style={styles.switchLabel}>Automatic sync</Text>
@@ -1506,124 +2176,7 @@ function BackupsScreen({ user, token }: { user: AuthUser; token: string }) {
           ) : null}
           {lastSyncLabel ? <Text style={styles.hintText}>Last sync started: {lastSyncLabel}</Text> : null}
         </View>
-
-        <View style={styles.statusPanel}>
-          <Text style={styles.panelTitle}>Jobs ({jobs.length})</Text>
-          {loading ? (
-            <ActivityIndicator color="#0f766e" style={styles.userLoading} />
-          ) : jobs.length === 0 ? (
-            <Text style={styles.panelBody}>No backup jobs yet. Tap “Back up now” to verify your stored files.</Text>
-          ) : (
-            jobs.map((job) => (
-              <Pressable
-                key={job.id}
-                onPress={() => openJob(job)}
-                style={({ pressed }) => [styles.jobRow, pressed && styles.pressed]}
-              >
-                <View style={styles.userInfo}>
-                  <Text numberOfLines={1} style={styles.userName}>{job.name}</Text>
-                  <Text style={styles.userRole}>
-                    {new Date(job.createdAt).toLocaleString()} · {progressLabel(job)}
-                  </Text>
-                </View>
-                <View style={styles.jobBadge}>
-                  <Text style={[styles.jobBadgeText, { color: jobStatusColor(job.status) }]}>
-                    {job.status}
-                  </Text>
-                </View>
-              </Pressable>
-            ))
-          )}
-        </View>
       </ScrollView>
-
-      <Modal
-        animationType="slide"
-        onRequestClose={() => setSelectedJob(null)}
-        transparent
-        visible={selectedJob !== null}
-      >
-        <KeyboardAvoidingView
-          behavior={Platform.OS === "ios" ? "padding" : undefined}
-          style={styles.modalOverlay}
-        >
-          <View style={[styles.modalCard, styles.jobModalCard]}>
-            <Text style={styles.modalTitle}>{selectedJob?.job.name}</Text>
-            <Text style={styles.hintText}>
-              Status: {selectedJob?.job.status} · {progressLabel(selectedJob?.job ?? { counts: { total: 0, pending: 0, processing: 0, completed: 0, failed: 0 } } as BackupJob)}
-            </Text>
-            <ScrollView style={styles.jobItemList}>
-              {(selectedJob?.items ?? []).map((item) => (
-                <View key={item.id} style={styles.jobItemRow}>
-                  <View style={styles.userInfo}>
-                    <Text numberOfLines={1} style={styles.userName}>{item.name}</Text>
-                    {item.error ? <Text style={styles.jobItemError}>{item.error}</Text> : null}
-                  </View>
-                  <Text style={[styles.jobItemStatus, { color: jobStatusColor(item.status) }]}>
-                    {item.status}
-                  </Text>
-                </View>
-              ))}
-            </ScrollView>
-            <Pressable
-              onPress={() => setSelectedJob(null)}
-              style={({ pressed }) => [styles.secondaryButton, pressed && styles.pressed]}
-            >
-              <Text style={styles.secondaryText}>Close</Text>
-            </Pressable>
-          </View>
-        </KeyboardAvoidingView>
-      </Modal>
-    </View>
-  );
-}
-
-function DocumentsScreen({ user }: { user: AuthUser }) {
-  return (
-    <View style={styles.placeholderWrap}>
-      <Text style={styles.adminTitle}>Documents</Text>
-      <Text style={styles.subtitle}>Signed in as {user.username}</Text>
-
-      <View style={styles.statusPanel}>
-        <Text style={styles.panelTitle}>Coming soon</Text>
-        <Text style={styles.panelBody}>
-          Files and documents backed up on this device will appear here.
-        </Text>
-      </View>
-    </View>
-  );
-}
-
-function MusicScreen({ user }: { user: AuthUser }) {
-  return (
-    <View style={styles.placeholderWrap}>
-      <Text style={styles.adminTitle}>Music</Text>
-      <Text style={styles.subtitle}>Signed in as {user.username}</Text>
-
-      <View style={styles.statusPanel}>
-        <Text style={styles.panelTitle}>Coming soon</Text>
-        <Text style={styles.panelBody}>
-          Music and audio backed up on this device will appear here.
-        </Text>
-      </View>
-    </View>
-  );
-}
-
-function SettingsScreen({ user }: { user: AuthUser }) {
-  return (
-    <View style={styles.placeholderWrap}>
-      <Text style={styles.adminTitle}>Settings</Text>
-      <Text style={styles.subtitle}>Signed in as {user.username}</Text>
-
-      <View style={styles.statusPanel}>
-        <Text style={styles.panelTitle}>Account</Text>
-        <Text style={styles.panelBody}>Username: {user.username}</Text>
-        <Text style={styles.panelBody}>Role: {user.isAdmin ? "Admin" : "Standard"}</Text>
-        <Text style={styles.panelBody}>
-          Storage quota: {user.storageQuotaMB > 0 ? `${user.storageQuotaMB} MB` : "Unlimited"}
-        </Text>
-      </View>
     </View>
   );
 }
@@ -1648,6 +2201,9 @@ function AdminScreen({
   const [editQuota, setEditQuota] = useState("");
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [drives, setDrives] = useState<DrivesResult | null>(null);
+  const [drivesLoading, setDrivesLoading] = useState(true);
+  const [savingMode, setSavingMode] = useState(false);
 
   async function refresh() {
     const response = await listUsers(token);
@@ -1660,7 +2216,27 @@ function AdminScreen({
         Alert.alert("Could not load users", error instanceof Error ? error.message : "Try again.")
       )
       .finally(() => setLoading(false));
-  }, []);
+    getDrives(token)
+      .then(setDrives)
+      .catch((error) =>
+        Alert.alert("Could not load storage", error instanceof Error ? error.message : "Try again.")
+      )
+      .finally(() => setDrivesLoading(false));
+  }, [token]);
+
+  async function changeMode(mode: string) {
+    setSavingMode(true);
+    try {
+      setDrives(await setDriveMode(token, mode));
+    } catch (error) {
+      Alert.alert(
+        "Could not change storage mode",
+        error instanceof Error ? error.message : "Try again."
+      );
+    } finally {
+      setSavingMode(false);
+    }
+  }
 
   async function createUser() {
     if (!username.trim() || !password) {
@@ -1813,6 +2389,68 @@ function AdminScreen({
           >
             <Text style={styles.primaryText}>{creating ? "Creating..." : "Create User"}</Text>
           </Pressable>
+        </View>
+
+        <View style={styles.statusPanel}>
+          <Text style={styles.panelTitle}>Storage / RAID</Text>
+          <Text style={styles.panelBody}>
+            Choose how uploads use the storage drives. Mirror writes every file to every drive
+            (redundant, like RAID 1); Independent spreads files across drives for capacity (like
+            JBOD).
+          </Text>
+          {drivesLoading ? (
+            <ActivityIndicator color="#0f766e" style={styles.userLoading} />
+          ) : drives ? (
+            <>
+              <View style={styles.modeRow}>
+                {(["mirror", "independent"] as const).map((mode) => {
+                  const active = drives.mode === mode;
+                  return (
+                    <Pressable
+                      disabled={savingMode || active}
+                      key={mode}
+                      onPress={() => changeMode(mode)}
+                      style={({ pressed }) => [
+                        styles.modeButton,
+                        active && styles.modeButtonActive,
+                        pressed && styles.pressed,
+                        (savingMode || active) && styles.disabled
+                      ]}
+                    >
+                      <Text style={[styles.modeButtonText, active && styles.modeButtonTextActive]}>
+                        {mode === "mirror" ? "Mirror (RAID 1)" : "Independent (JBOD)"}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              {drives.drives.map((drive) => (
+                <View key={drive.id} style={styles.driveRow}>
+                  <View style={styles.userInfo}>
+                    <Text style={styles.userName}>Drive {drive.id}</Text>
+                    <Text numberOfLines={1} style={styles.userRole}>{drive.path}</Text>
+                  </View>
+                  <View
+                    style={[
+                      styles.driveStatus,
+                      drive.online ? styles.driveOnline : styles.driveOffline
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.driveStatusText,
+                        drive.online
+                          ? styles.driveStatusTextOnline
+                          : styles.driveStatusTextOffline
+                      ]}
+                    >
+                      {drive.online ? "Online" : "Offline"}
+                    </Text>
+                  </View>
+                </View>
+              ))}
+            </>
+          ) : null}
         </View>
 
         <View style={styles.statusPanel}>
@@ -2601,5 +3239,120 @@ const styles = StyleSheet.create({
     color: "#dc2626",
     fontSize: 15,
     fontWeight: "800"
+  },
+  roleBadge: {
+    backgroundColor: "#0f766e",
+    borderRadius: 16,
+    paddingHorizontal: 12,
+    paddingVertical: 6
+  },
+  headerActions: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 10
+  },
+  headerButton: {
+    marginTop: 0
+  },
+  breadcrumbRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 4,
+    marginBottom: 4,
+    marginTop: 10
+  },
+  breadcrumbLink: {
+    color: "#0f766e",
+    fontSize: 14,
+    fontWeight: "700"
+  },
+  docRow: {
+    alignItems: "center",
+    borderTopColor: "#e2e8f0",
+    borderTopWidth: 1,
+    flexDirection: "row",
+    gap: 10,
+    justifyContent: "space-between",
+    paddingVertical: 12
+  },
+  docMain: {
+    alignItems: "center",
+    flex: 1,
+    flexDirection: "row",
+    gap: 10,
+    minWidth: 0
+  },
+  docActions: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 8
+  },
+  roleBadgeText: {
+    color: "#ffffff",
+    fontSize: 13,
+    fontWeight: "800"
+  },
+  homeMeta: {
+    color: "#64748b",
+    fontSize: 13,
+    marginTop: 12,
+    textAlign: "center"
+  },
+  modeRow: {
+    flexDirection: "row",
+    gap: 12,
+    marginTop: 12
+  },
+  modeButton: {
+    alignItems: "center",
+    borderColor: "#cbd5e1",
+    borderRadius: 8,
+    borderWidth: 1,
+    flex: 1,
+    justifyContent: "center",
+    paddingHorizontal: 8,
+    paddingVertical: 12
+  },
+  modeButtonActive: {
+    backgroundColor: "#0f766e",
+    borderColor: "#0f766e"
+  },
+  modeButtonText: {
+    color: "#334155",
+    fontSize: 14,
+    fontWeight: "700"
+  },
+  modeButtonTextActive: {
+    color: "#ffffff"
+  },
+  driveRow: {
+    alignItems: "center",
+    borderTopColor: "#e2e8f0",
+    borderTopWidth: 1,
+    flexDirection: "row",
+    justifyContent: "space-between",
+    marginTop: 12,
+    paddingTop: 10
+  },
+  driveStatus: {
+    borderRadius: 12,
+    paddingHorizontal: 10,
+    paddingVertical: 4
+  },
+  driveOnline: {
+    backgroundColor: "#dcfce7"
+  },
+  driveOffline: {
+    backgroundColor: "#fee2e2"
+  },
+  driveStatusText: {
+    fontSize: 12,
+    fontWeight: "800"
+  },
+  driveStatusTextOnline: {
+    color: "#166534"
+  },
+  driveStatusTextOffline: {
+    color: "#b91c1c"
   }
 });

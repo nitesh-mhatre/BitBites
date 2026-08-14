@@ -60,7 +60,8 @@ type Drive struct {
 // lowercase hex digest of the stored bytes, computed at upload time and
 // re-verified on demand so clients can confirm the file arrived intact.
 // DriveID is the drive holding the canonical copy (in mirror mode every
-// online drive holds a copy).
+// online drive holds a copy). FolderID is the user folder holding the file
+// (nil = the user's root).
 type File struct {
 	ID          int       `json:"id"`
 	UserID      int       `json:"userId"`
@@ -69,7 +70,18 @@ type File struct {
 	Size        int64     `json:"size"`
 	SHA256      string    `json:"sha256"`
 	DriveID     int       `json:"driveId"`
+	FolderID    *int      `json:"folderId"`
 	CreatedAt   time.Time `json:"createdAt"`
+}
+
+// Folder is a user-created container for organizing uploaded documents.
+// ParentID is nil for root-level folders; folders nest arbitrarily deep, so
+// subfolders are just folders whose parent is another folder.
+type Folder struct {
+	ID       int    `json:"id"`
+	UserID   int    `json:"userId"`
+	ParentID *int   `json:"parentId"`
+	Name     string `json:"name"`
 }
 
 // migrations are applied in order; PRAGMA user_version tracks the current
@@ -106,6 +118,17 @@ var migrations = []string{
 		value TEXT NOT NULL
 	);
 	ALTER TABLE files ADD COLUMN drive_id INTEGER NOT NULL DEFAULT 0;`,
+	// v5: user folders for organizing documents. Files gain an optional
+	// folder_id (NULL = user root) and folders nest via parent_id, so
+	// subfolders are just folders whose parent is another folder.
+	`CREATE TABLE IF NOT EXISTS folders (
+		id        INTEGER PRIMARY KEY AUTOINCREMENT,
+		user_id   INTEGER NOT NULL,
+		parent_id INTEGER,
+		name      TEXT    NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_folders_user_id ON folders(user_id);
+	ALTER TABLE files ADD COLUMN folder_id INTEGER;`,
 }
 
 // Store persists uploaded file metadata in SQLite and their bytes under the
@@ -490,7 +513,7 @@ func (s *Store) Create(userID int, name, contentType string, quotaMB int, src io
 // ListByUser returns the user's files, newest first.
 func (s *Store) ListByUser(userID int) ([]File, error) {
 	rows, err := s.db.Query(
-		"SELECT id, user_id, name, content_type, size, sha256, drive_id, created_at FROM files WHERE user_id = ? ORDER BY id DESC",
+		"SELECT id, user_id, name, content_type, size, sha256, drive_id, folder_id, created_at FROM files WHERE user_id = ? ORDER BY id DESC",
 		userID,
 	)
 	if err != nil {
@@ -500,16 +523,10 @@ func (s *Store) ListByUser(userID int) ([]File, error) {
 
 	files := []File{}
 	for rows.Next() {
-		var f File
-		var createdAt string
-		if err := rows.Scan(&f.ID, &f.UserID, &f.Name, &f.ContentType, &f.Size, &f.SHA256, &f.DriveID, &createdAt); err != nil {
+		f, err := scanFile(rows)
+		if err != nil {
 			return nil, err
 		}
-		parsed, err := time.Parse(time.RFC3339Nano, createdAt)
-		if err != nil {
-			return nil, fmt.Errorf("parse created_at: %w", err)
-		}
-		f.CreatedAt = parsed
 		files = append(files, f)
 	}
 	return files, rows.Err()
@@ -518,7 +535,7 @@ func (s *Store) ListByUser(userID int) ([]File, error) {
 // Get returns metadata for one of the user's files.
 func (s *Store) Get(userID, id int) (File, error) {
 	return s.fileFromQuery(
-		"SELECT id, user_id, name, content_type, size, sha256, drive_id, created_at FROM files WHERE id = ? AND user_id = ?",
+		"SELECT id, user_id, name, content_type, size, sha256, drive_id, folder_id, created_at FROM files WHERE id = ? AND user_id = ?",
 		id, userID,
 	)
 }
@@ -619,7 +636,193 @@ func (s *Store) DeleteUserData(userID int) (int, error) {
 	if _, err := s.db.Exec("DELETE FROM files WHERE user_id = ?", userID); err != nil {
 		return len(ids), err
 	}
+	if _, err := s.db.Exec("DELETE FROM folders WHERE user_id = ?", userID); err != nil {
+		return len(ids), err
+	}
 	return len(ids), nil
+}
+
+// CreateFolder creates a new folder under the given parent (nil = user root).
+// The parent must belong to the same user, so folders can never cross users.
+func (s *Store) CreateFolder(userID int, name string, parentID *int) (Folder, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return Folder{}, errors.New("folder name is required")
+	}
+	if parentID != nil {
+		if _, err := s.folderFromQuery(
+			"SELECT id, user_id, parent_id, name FROM folders WHERE id = ? AND user_id = ?",
+			*parentID, userID,
+		); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return Folder{}, errors.New("parent folder not found")
+			}
+			return Folder{}, err
+		}
+	}
+	res, err := s.db.Exec(
+		"INSERT INTO folders (user_id, parent_id, name) VALUES (?, ?, ?)",
+		userID, parentID, name,
+	)
+	if err != nil {
+		return Folder{}, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return Folder{}, err
+	}
+	return Folder{ID: int(id), UserID: userID, ParentID: parentID, Name: name}, nil
+}
+
+// ListFolders returns the user's folders, parents before children, so a
+// client can build the tree by walking the flat list in order.
+func (s *Store) ListFolders(userID int) ([]Folder, error) {
+	rows, err := s.db.Query("SELECT id, user_id, parent_id, name FROM folders WHERE user_id = ? ORDER BY id", userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	folders := []Folder{}
+	for rows.Next() {
+		var f Folder
+		var parentID sql.NullInt64
+		if err := rows.Scan(&f.ID, &f.UserID, &parentID, &f.Name); err != nil {
+			return nil, err
+		}
+		if parentID.Valid {
+			value := int(parentID.Int64)
+			f.ParentID = &value
+		}
+		folders = append(folders, f)
+	}
+	return folders, rows.Err()
+}
+
+// DeleteFolder removes the folder and all of its subfolders. Files inside the
+// deleted folders move back to the user's root instead of being deleted.
+// It returns ErrNotFound when the folder does not belong to the user.
+func (s *Store) DeleteFolder(userID, id int) error {
+	// The folder must exist and belong to the user before any subtree work;
+	// otherwise deleting an unknown or foreign id would silently succeed.
+	if _, err := s.folderFromQuery(
+		"SELECT id, user_id, parent_id, name FROM folders WHERE id = ? AND user_id = ?",
+		id, userID,
+	); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return ErrNotFound
+		}
+		return err
+	}
+
+	ids, err := s.collectFolderIDs(userID, id)
+	if err != nil {
+		return err
+	}
+
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	args := make([]any, len(ids))
+	for i, fid := range ids {
+		args[i] = fid
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec("UPDATE files SET folder_id = NULL WHERE folder_id IN ("+placeholders+")", args...); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM folders WHERE id IN ("+placeholders+")", args...); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// collectFolderIDs gathers the folder's own id plus every descendant id,
+// walking parent_id links so nested subfolders are all covered.
+func (s *Store) collectFolderIDs(userID, rootID int) ([]int, error) {
+	var ids []int
+	queue := []int{rootID}
+	for len(queue) > 0 {
+		current := queue[0]
+		queue = queue[1:]
+		ids = append(ids, current)
+
+		rows, err := s.db.Query(
+			"SELECT id FROM folders WHERE user_id = ? AND parent_id = ?",
+			userID, current,
+		)
+		if err != nil {
+			return nil, err
+		}
+		var children []int
+		for rows.Next() {
+			var child int
+			if err := rows.Scan(&child); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			children = append(children, child)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		queue = append(queue, children...)
+	}
+	return ids, nil
+}
+
+// MoveFile moves a file into a folder (nil folderID = the user's root). The
+// target folder must belong to the user. Returns ErrNotFound when the file
+// does not belong to the user or does not exist.
+func (s *Store) MoveFile(userID, fileID int, folderID *int) (File, error) {
+	if folderID != nil {
+		if _, err := s.folderFromQuery(
+			"SELECT id, user_id, parent_id, name FROM folders WHERE id = ? AND user_id = ?",
+			*folderID, userID,
+		); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return File{}, errors.New("folder not found")
+			}
+			return File{}, err
+		}
+	}
+	res, err := s.db.Exec(
+		"UPDATE files SET folder_id = ? WHERE id = ? AND user_id = ?",
+		folderID, fileID, userID,
+	)
+	if err != nil {
+		return File{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return File{}, err
+	}
+	if n == 0 {
+		return File{}, ErrNotFound
+	}
+	return s.Get(userID, fileID)
+}
+
+func (s *Store) folderFromQuery(query string, args ...any) (Folder, error) {
+	var f Folder
+	var parentID sql.NullInt64
+	err := s.db.QueryRow(query, args...).Scan(&f.ID, &f.UserID, &parentID, &f.Name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Folder{}, ErrNotFound
+	}
+	if err != nil {
+		return Folder{}, err
+	}
+	if parentID.Valid {
+		value := int(parentID.Int64)
+		f.ParentID = &value
+	}
+	return f, nil
 }
 
 // backfillHashes computes and stores the SHA-256 digest for any file record
@@ -787,14 +990,30 @@ func (s *Store) usedBytes(userID int) (int64, error) {
 }
 
 func (s *Store) fileFromQuery(query string, args ...any) (File, error) {
-	var f File
-	var createdAt string
-	err := s.db.QueryRow(query, args...).Scan(&f.ID, &f.UserID, &f.Name, &f.ContentType, &f.Size, &f.SHA256, &f.DriveID, &createdAt)
+	f, err := scanFile(s.db.QueryRow(query, args...))
 	if errors.Is(err, sql.ErrNoRows) {
 		return File{}, ErrNotFound
 	}
+	return f, err
+}
+
+// scanFile reads one file row (including the nullable folder_id) from a
+// scanner. The SELECT must list folder_id before created_at.
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanFile(row rowScanner) (File, error) {
+	var f File
+	var folderID sql.NullInt64
+	var createdAt string
+	err := row.Scan(&f.ID, &f.UserID, &f.Name, &f.ContentType, &f.Size, &f.SHA256, &f.DriveID, &folderID, &createdAt)
 	if err != nil {
 		return File{}, err
+	}
+	if folderID.Valid {
+		value := int(folderID.Int64)
+		f.FolderID = &value
 	}
 	parsed, err := time.Parse(time.RFC3339Nano, createdAt)
 	if err != nil {

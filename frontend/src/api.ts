@@ -28,7 +28,15 @@ export type BackedUpFile = {
   contentType: string;
   size: number;
   sha256: string;
+  folderId?: number | null;
   createdAt: string;
+};
+
+export type Folder = {
+  id: number;
+  userId: number;
+  parentId: number | null;
+  name: string;
 };
 
 export type FileHashResult = {
@@ -234,6 +242,36 @@ export async function uploadFile(
 
 export async function getFileHash(token: string, id: number) {
   return request<FileHashResult>(`/api/files/${id}/hash`, {}, token);
+}
+
+export async function listFolders(token: string) {
+  return request<{ folders: Folder[] }>("/api/folders", {}, token);
+}
+
+export async function createFolder(token: string, name: string, parentId?: number | null) {
+  return request<{ folder: Folder }>(
+    "/api/folders",
+    {
+      method: "POST",
+      body: JSON.stringify({ name, parentId: parentId ?? null })
+    },
+    token
+  );
+}
+
+export async function deleteFolder(token: string, id: number) {
+  return request<void>(`/api/folders/${id}`, { method: "DELETE" }, token);
+}
+
+export async function moveFile(token: string, id: number, folderId?: number | null) {
+  return request<{ file: BackedUpFile }>(
+    `/api/files/${id}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ folderId: folderId ?? null })
+    },
+    token
+  );
 }
 
 export async function deleteFile(token: string, id: number) {
