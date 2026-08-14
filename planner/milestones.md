@@ -2,7 +2,7 @@
 
 ## Milestone 1: Authentication
 
-Status: `In Progress`
+Status: `Done`
 
 - [x] Create backend folder.
 - [x] Create frontend folder.
@@ -15,7 +15,8 @@ Status: `In Progress`
 - [x] Create frontend login screen.
 - [x] Create frontend logout flow.
 - [x] Run backend tests on a machine with Go installed.
-- [ ] Run frontend locally on a machine with Node/npm installed.
+- [x] Run frontend locally on a machine with Node/npm installed (verified:
+      `expo start` boots and serves a dev iOS bundle over HTTP).
 - [x] Replace file-backed auth store with SQLite.
 
 ## Milestone 2: Admin/User Management
@@ -30,27 +31,29 @@ Status: `Done`
 
 ## Milestone 3: Backup Intake
 
-Status: `In Progress`
+Status: `Done`
 
 - [x] Define file metadata model.
 - [x] Add upload endpoint.
 - [x] Store uploaded files under safe generated paths.
 - [x] Add SHA-256 verification.
-- [x] Add resumable/in-progress states.
+- [x] Add resumable/in-progress states (backup job/item statuses).
 
 ## Milestone 4: Gallery MVP
 
-Status: `In Progress`
+Status: `Done`
 
 - [x] List uploaded photos/videos.
 - [x] Show backup status (Backups tab + sync scheduler).
-- [ ] Add media detail view.
+- [x] Add media detail view (full-screen photo viewer with pinch-zoom,
+      navigate, delete, and SHA-256 verify).
 - [x] Prepare thumbnail worker task.
 
 ## Milestone 5: Documents and Music
 
-Status: `Backlog`
+Status: `Done`
 
-- [ ] Add document upload and folder metadata.
-- [ ] Add music upload and metadata placeholders.
-- [ ] Add streaming endpoint with range support.
+- [x] Add document upload and folder metadata.
+- [x] Add music upload and streaming playback (player, playlists, file manager).
+- [x] Add streaming endpoint with range support.
+- [x] Read embedded music metadata (artist/album/artwork).

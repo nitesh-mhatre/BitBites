@@ -61,7 +61,9 @@ type Drive struct {
 // re-verified on demand so clients can confirm the file arrived intact.
 // DriveID is the drive holding the canonical copy (in mirror mode every
 // online drive holds a copy). FolderID is the user folder holding the file
-// (nil = the user's root).
+// (nil = the user's root). Title/Artist/Album are the embedded audio tags
+// (nil = none found); HasArtwork reports whether embedded cover art was
+// extracted and is served by the artwork endpoint.
 type File struct {
 	ID          int       `json:"id"`
 	UserID      int       `json:"userId"`
@@ -72,6 +74,10 @@ type File struct {
 	DriveID     int       `json:"driveId"`
 	FolderID    *int      `json:"folderId"`
 	CreatedAt   time.Time `json:"createdAt"`
+	Title       *string   `json:"title"`
+	Artist      *string   `json:"artist"`
+	Album       *string   `json:"album"`
+	HasArtwork  bool      `json:"hasArtwork"`
 }
 
 // Folder is a user-created container for organizing uploaded documents.
@@ -82,6 +88,23 @@ type Folder struct {
 	UserID   int    `json:"userId"`
 	ParentID *int   `json:"parentId"`
 	Name     string `json:"name"`
+}
+
+// Playlist is a user-created ordered collection of uploaded music files.
+// TrackCount is the number of files currently in the playlist.
+type Playlist struct {
+	ID         int       `json:"id"`
+	UserID     int       `json:"userId"`
+	Name       string    `json:"name"`
+	TrackCount int       `json:"trackCount"`
+	CreatedAt  time.Time `json:"createdAt"`
+}
+
+// PlaylistTrack is a file inside a playlist together with its 1-based
+// position. Tracks are stored in insertion order.
+type PlaylistTrack struct {
+	File
+	Position int `json:"position"`
 }
 
 // migrations are applied in order; PRAGMA user_version tracks the current
@@ -129,6 +152,31 @@ var migrations = []string{
 	);
 	CREATE INDEX IF NOT EXISTS idx_folders_user_id ON folders(user_id);
 	ALTER TABLE files ADD COLUMN folder_id INTEGER;`,
+	// v6: user playlists for music. playlist_files links files (in insertion
+	// order via position) to a playlist; a file may appear in many playlists
+	// but only once per playlist (PK on playlist_id + file_id).
+	`CREATE TABLE IF NOT EXISTS playlists (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		user_id    INTEGER NOT NULL,
+		name       TEXT    NOT NULL,
+		created_at TEXT    NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_playlists_user_id ON playlists(user_id);
+	CREATE TABLE IF NOT EXISTS playlist_files (
+		playlist_id INTEGER NOT NULL,
+		file_id     INTEGER NOT NULL,
+		position    INTEGER NOT NULL,
+		added_at    TEXT    NOT NULL,
+		PRIMARY KEY (playlist_id, file_id)
+	);
+	CREATE INDEX IF NOT EXISTS idx_playlist_files_playlist ON playlist_files(playlist_id);`,
+	// v7: embedded audio metadata (title/artist/album + has_artwork flag)
+	// extracted from music tags so the player can show real track info and
+	// cover art instead of file names. NULL tags mean none were found.
+	`ALTER TABLE files ADD COLUMN title TEXT;
+	ALTER TABLE files ADD COLUMN artist TEXT;
+	ALTER TABLE files ADD COLUMN album TEXT;
+	ALTER TABLE files ADD COLUMN has_artwork INTEGER NOT NULL DEFAULT 0;`,
 }
 
 // Store persists uploaded file metadata in SQLite and their bytes under the
@@ -183,6 +231,10 @@ func NewStore(dbPath, dataRoot string, extraRoots ...string) (*Store, error) {
 		return nil, err
 	}
 	if err := store.resetInterruptedThumbnails(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := store.backfillAudioMetadata(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -498,22 +550,22 @@ func (s *Store) Create(userID int, name, contentType string, quotaMB int, src io
 		}
 	}
 
-	return File{
-		ID:          int(id),
-		UserID:      userID,
-		Name:        name,
-		ContentType: contentType,
-		Size:        written,
-		SHA256:      sum,
-		DriveID:     canonical.ID,
-		CreatedAt:   now,
-	}, nil
+	// Audio files get their embedded tags extracted so the music player can
+	// show real titles/artists and cover art. Metadata problems never fail an
+	// upload: the file stays, just untagged.
+	_ = s.storeMetadata(userID, int(id))
+
+	created, err := s.Get(userID, int(id))
+	if err != nil {
+		return File{}, err
+	}
+	return created, nil
 }
 
 // ListByUser returns the user's files, newest first.
 func (s *Store) ListByUser(userID int) ([]File, error) {
 	rows, err := s.db.Query(
-		"SELECT id, user_id, name, content_type, size, sha256, drive_id, folder_id, created_at FROM files WHERE user_id = ? ORDER BY id DESC",
+		"SELECT id, user_id, name, content_type, size, sha256, drive_id, folder_id, created_at, title, artist, album, has_artwork FROM files WHERE user_id = ? ORDER BY id DESC",
 		userID,
 	)
 	if err != nil {
@@ -535,7 +587,7 @@ func (s *Store) ListByUser(userID int) ([]File, error) {
 // Get returns metadata for one of the user's files.
 func (s *Store) Get(userID, id int) (File, error) {
 	return s.fileFromQuery(
-		"SELECT id, user_id, name, content_type, size, sha256, drive_id, folder_id, created_at FROM files WHERE id = ? AND user_id = ?",
+		"SELECT id, user_id, name, content_type, size, sha256, drive_id, folder_id, created_at, title, artist, album, has_artwork FROM files WHERE id = ? AND user_id = ?",
 		id, userID,
 	)
 }
@@ -590,12 +642,19 @@ func (s *Store) Delete(userID, id int) (bool, error) {
 	if n == 0 {
 		return false, nil
 	}
+	// Removing the file also drops it from every playlist that referenced it.
+	if _, err := s.db.Exec("DELETE FROM playlist_files WHERE file_id = ?", id); err != nil {
+		return true, err
+	}
 	for _, d := range s.drives {
 		if err := os.Remove(s.diskPath(d.ID, userID, id)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return true, err
 		}
 	}
 	if err := os.Remove(s.thumbPath(userID, id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return true, err
+	}
+	if err := os.Remove(s.artworkPath(userID, id)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return true, err
 	}
 	return true, nil
@@ -631,12 +690,19 @@ func (s *Store) DeleteUserData(userID int) (int, error) {
 		if err := os.Remove(s.thumbPath(userID, id)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return len(ids), err
 		}
+		if err := os.Remove(s.artworkPath(userID, id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return len(ids), err
+		}
 	}
 
 	if _, err := s.db.Exec("DELETE FROM files WHERE user_id = ?", userID); err != nil {
 		return len(ids), err
 	}
 	if _, err := s.db.Exec("DELETE FROM folders WHERE user_id = ?", userID); err != nil {
+		return len(ids), err
+	}
+	// Playlists are user data too, so a data reset clears them entirely.
+	if _, err := s.db.Exec("DELETE FROM playlists WHERE user_id = ?", userID); err != nil {
 		return len(ids), err
 	}
 	return len(ids), nil
@@ -806,6 +872,194 @@ func (s *Store) MoveFile(userID, fileID int, folderID *int) (File, error) {
 		return File{}, ErrNotFound
 	}
 	return s.Get(userID, fileID)
+}
+
+// CreatePlaylist creates a new empty playlist for the user.
+func (s *Store) CreatePlaylist(userID int, name string) (Playlist, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return Playlist{}, errors.New("playlist name is required")
+	}
+	res, err := s.db.Exec(
+		"INSERT INTO playlists (user_id, name, created_at) VALUES (?, ?, ?)",
+		userID, name, formatTime(time.Now().UTC()),
+	)
+	if err != nil {
+		return Playlist{}, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return Playlist{}, err
+	}
+	return Playlist{ID: int(id), UserID: userID, Name: name, CreatedAt: time.Now().UTC()}, nil
+}
+
+// ListPlaylists returns the user's playlists (newest first) with their track
+// counts.
+func (s *Store) ListPlaylists(userID int) ([]Playlist, error) {
+	rows, err := s.db.Query(
+		`SELECT p.id, p.user_id, p.name, p.created_at, COUNT(pf.file_id)
+		 FROM playlists p LEFT JOIN playlist_files pf ON pf.playlist_id = p.id
+		 WHERE p.user_id = ?
+		 GROUP BY p.id ORDER BY p.id DESC`,
+		userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	playlists := []Playlist{}
+	for rows.Next() {
+		var p Playlist
+		var createdAt string
+		if err := rows.Scan(&p.ID, &p.UserID, &p.Name, &createdAt, &p.TrackCount); err != nil {
+			return nil, err
+		}
+		parsed, err := time.Parse(time.RFC3339Nano, createdAt)
+		if err != nil {
+			return nil, fmt.Errorf("parse playlist created_at: %w", err)
+		}
+		p.CreatedAt = parsed
+		playlists = append(playlists, p)
+	}
+	return playlists, rows.Err()
+}
+
+// GetPlaylist returns one of the user's playlists. Returns ErrNotFound when
+// the playlist does not belong to the user or does not exist.
+func (s *Store) GetPlaylist(userID, id int) (Playlist, error) {
+	var p Playlist
+	var createdAt string
+	err := s.db.QueryRow(
+		`SELECT p.id, p.user_id, p.name, p.created_at, COUNT(pf.file_id)
+		 FROM playlists p LEFT JOIN playlist_files pf ON pf.playlist_id = p.id
+		 WHERE p.id = ? AND p.user_id = ?
+		 GROUP BY p.id`,
+		id, userID,
+	).Scan(&p.ID, &p.UserID, &p.Name, &createdAt, &p.TrackCount)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Playlist{}, ErrNotFound
+	}
+	if err != nil {
+		return Playlist{}, err
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, createdAt)
+	if err != nil {
+		return Playlist{}, fmt.Errorf("parse playlist created_at: %w", err)
+	}
+	p.CreatedAt = parsed
+	return p, nil
+}
+
+// PlaylistTracks returns the files in a playlist in insertion order. The
+// playlist must belong to the user.
+func (s *Store) PlaylistTracks(userID, playlistID int) ([]PlaylistTrack, error) {
+	if _, err := s.GetPlaylist(userID, playlistID); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(
+		`SELECT f.id, f.user_id, f.name, f.content_type, f.size, f.sha256, f.drive_id, f.folder_id, f.created_at, f.title, f.artist, f.album, f.has_artwork, pf.position
+		 FROM playlist_files pf JOIN files f ON f.id = pf.file_id
+		 WHERE pf.playlist_id = ? AND f.user_id = ?
+		 ORDER BY pf.position`,
+		playlistID, userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	tracks := []PlaylistTrack{}
+	for rows.Next() {
+		track, err := scanPlaylistTrack(rows)
+		if err != nil {
+			return nil, err
+		}
+		tracks = append(tracks, track)
+	}
+	return tracks, rows.Err()
+}
+
+// RenamePlaylist updates a playlist's name. Returns ErrNotFound when the
+// playlist does not belong to the user or does not exist.
+func (s *Store) RenamePlaylist(userID, id int, name string) (Playlist, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return Playlist{}, errors.New("playlist name is required")
+	}
+	res, err := s.db.Exec(
+		"UPDATE playlists SET name = ? WHERE id = ? AND user_id = ?",
+		name, id, userID,
+	)
+	if err != nil {
+		return Playlist{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return Playlist{}, err
+	}
+	if n == 0 {
+		return Playlist{}, ErrNotFound
+	}
+	return s.GetPlaylist(userID, id)
+}
+
+// DeletePlaylist removes the playlist and its file links. Returns ErrNotFound
+// when the playlist does not belong to the user or does not exist.
+func (s *Store) DeletePlaylist(userID, id int) error {
+	if _, err := s.GetPlaylist(userID, id); err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("DELETE FROM playlist_files WHERE playlist_id = ?", id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM playlists WHERE id = ? AND user_id = ?", id, userID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// AddPlaylistFile appends a file to the end of a playlist. The playlist and
+// the file must both belong to the user. Adding the same file twice is a
+// no-op (a file appears once per playlist).
+func (s *Store) AddPlaylistFile(userID, playlistID, fileID int) error {
+	if _, err := s.GetPlaylist(userID, playlistID); err != nil {
+		return err
+	}
+	if _, err := s.Get(userID, fileID); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return errors.New("file not found")
+		}
+		return err
+	}
+	now := formatTime(time.Now().UTC())
+	_, err := s.db.Exec(
+		`INSERT OR IGNORE INTO playlist_files (playlist_id, file_id, position, added_at)
+		 SELECT ?, ?, COALESCE(MAX(position), 0) + 1, ?
+		 FROM playlist_files WHERE playlist_id = ?`,
+		playlistID, fileID, now, playlistID,
+	)
+	return err
+}
+
+// RemovePlaylistFile removes a file from a playlist. Returns ErrNotFound when
+// the playlist does not belong to the user; removing a track that is not in
+// the playlist is a no-op.
+func (s *Store) RemovePlaylistFile(userID, playlistID, fileID int) error {
+	if _, err := s.GetPlaylist(userID, playlistID); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(
+		"DELETE FROM playlist_files WHERE playlist_id = ? AND file_id = ?",
+		playlistID, fileID,
+	)
+	return err
 }
 
 func (s *Store) folderFromQuery(query string, args ...any) (Folder, error) {
@@ -1007,7 +1261,11 @@ func scanFile(row rowScanner) (File, error) {
 	var f File
 	var folderID sql.NullInt64
 	var createdAt string
-	err := row.Scan(&f.ID, &f.UserID, &f.Name, &f.ContentType, &f.Size, &f.SHA256, &f.DriveID, &folderID, &createdAt)
+	var hasArtwork int
+	err := row.Scan(
+		&f.ID, &f.UserID, &f.Name, &f.ContentType, &f.Size, &f.SHA256, &f.DriveID,
+		&folderID, &createdAt, &f.Title, &f.Artist, &f.Album, &hasArtwork,
+	)
 	if err != nil {
 		return File{}, err
 	}
@@ -1015,6 +1273,7 @@ func scanFile(row rowScanner) (File, error) {
 		value := int(folderID.Int64)
 		f.FolderID = &value
 	}
+	f.HasArtwork = hasArtwork != 0
 	parsed, err := time.Parse(time.RFC3339Nano, createdAt)
 	if err != nil {
 		return File{}, fmt.Errorf("parse created_at: %w", err)
@@ -1025,4 +1284,36 @@ func scanFile(row rowScanner) (File, error) {
 
 func formatTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339Nano)
+}
+
+// scanPlaylistTrack reads one playlist track row: the file columns (with the
+// nullable folder_id) followed by the track's position.
+type playlistRowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanPlaylistTrack(row playlistRowScanner) (PlaylistTrack, error) {
+	var track PlaylistTrack
+	var folderID sql.NullInt64
+	var createdAt string
+	var hasArtwork int
+	err := row.Scan(
+		&track.ID, &track.UserID, &track.Name, &track.ContentType, &track.Size, &track.SHA256,
+		&track.DriveID, &folderID, &createdAt, &track.Title, &track.Artist, &track.Album,
+		&hasArtwork, &track.Position,
+	)
+	if err != nil {
+		return PlaylistTrack{}, err
+	}
+	if folderID.Valid {
+		value := int(folderID.Int64)
+		track.FolderID = &value
+	}
+	track.HasArtwork = hasArtwork != 0
+	parsed, err := time.Parse(time.RFC3339Nano, createdAt)
+	if err != nil {
+		return PlaylistTrack{}, fmt.Errorf("parse created_at: %w", err)
+	}
+	track.CreatedAt = parsed
+	return track, nil
 }

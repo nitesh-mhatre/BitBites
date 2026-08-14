@@ -4,6 +4,40 @@
 
 Status: `In Progress`
 
+- Implemented BB-021: embedded music metadata.
+- Audio uploads now have their embedded tags (ID3v1/v2, MP4, FLAC, OGG, …)
+  extracted via `github.com/dhowden/tag`: migration v7 adds `title`/`artist`/
+  `album`/`has_artwork` to `files`, boot backfills legacy audio, and
+  `GET /api/files/{id}/artwork` serves cached cover art (on-demand fallback,
+  token-query auth, cleaned up on delete/reset). The player shows real cover
+  art and "Artist — Album" with the tag title, and track lists/pickers use tag
+  titles with artist/album subtitles (file name fallback). Verified with `go
+  test ./...`, `go vet`, `tsc --noEmit`, a Metro export, and a live smoke test
+  (hand-built ID3v2.3 MP3: upload response carried title/artist/album, artwork
+  endpoint served the embedded PNG).
+- Planner cleanup: board Review column emptied (all tasks Done); Milestone 1's
+  "run frontend locally" item verified by booting the Expo dev server and
+  serving a dev iOS bundle; Milestones 3/4/5 marked Done.
+- Implemented BB-020: music player, playlists & file manager.
+- Follow-up: background playback is now configured for dev/production builds
+  (iOS `UIBackgroundModes: ["audio"]` in `app.json`; `shouldPlayInBackground`
+  already requested at runtime). Expo Go itself still only plays foregrounded.
+  The Playlists card also gained a built-in, virtual "All songs" playlist that
+  always mirrors every audio file on the server (no storage, never stale; no
+  add/remove since it updates automatically).
+- The Music tab became a real screen with three side-swappable cards (paged
+  horizontally with header tabs): Player, Playlists, and Files. Songs uploaded
+  through the existing `/api/files` endpoint stream back via the content
+  endpoint, whose `http.ServeContent` already speaks HTTP range requests, so
+  seeking works with no byte-layout changes. Playback uses `expo-audio`
+  (`useAudioPlayer` + `useAudioPlayerStatus`): tap/drag seek bar, play/pause,
+  previous/next (restart-if-3s rule), shuffle, repeat off/all/one, volume, and
+  an up-next queue. Playlists are server-backed (migration v6 adds `playlists`
+  and `playlist_files`): create/rename/delete, play all, add/remove tracks
+  (deduped, insertion order), per-user scoping, and deleting a file cascades
+  out of every playlist and the current queue. Verified with `go test ./...`,
+  `go vet`, `tsc --noEmit`, an iOS Metro bundle export, and a live smoke test
+  (upload → playlist → add track → detail → 206 range request).
 - Implemented BB-019: document backup & safe-area fix.
 - All tab screens are now wrapped in a top safe-area inset (ScreenShell) so
   content no longer overlaps the clock/network indicators. The Documents tab

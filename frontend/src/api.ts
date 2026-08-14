@@ -30,6 +30,10 @@ export type BackedUpFile = {
   sha256: string;
   folderId?: number | null;
   createdAt: string;
+  title?: string | null;
+  artist?: string | null;
+  album?: string | null;
+  hasArtwork?: boolean;
 };
 
 export type Folder = {
@@ -42,6 +46,23 @@ export type Folder = {
 export type FileHashResult = {
   file: BackedUpFile;
   verified: boolean;
+};
+
+export type Playlist = {
+  id: number;
+  userId: number;
+  name: string;
+  trackCount: number;
+  createdAt: string;
+};
+
+export type PlaylistTrack = BackedUpFile & {
+  position: number;
+};
+
+export type PlaylistDetail = {
+  playlist: Playlist;
+  tracks: PlaylistTrack[];
 };
 
 export type Drive = {
@@ -278,6 +299,55 @@ export async function deleteFile(token: string, id: number) {
   return request<void>(`/api/files/${id}`, { method: "DELETE" }, token);
 }
 
+export async function listPlaylists(token: string) {
+  return request<{ playlists: Playlist[] }>("/api/playlists", {}, token);
+}
+
+export async function createPlaylist(token: string, name: string) {
+  return request<{ playlist: Playlist }>(
+    "/api/playlists",
+    {
+      method: "POST",
+      body: JSON.stringify({ name })
+    },
+    token
+  );
+}
+
+export async function getPlaylist(token: string, id: number) {
+  return request<PlaylistDetail>(`/api/playlists/${id}`, {}, token);
+}
+
+export async function renamePlaylist(token: string, id: number, name: string) {
+  return request<{ playlist: Playlist }>(
+    `/api/playlists/${id}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ name })
+    },
+    token
+  );
+}
+
+export async function deletePlaylist(token: string, id: number) {
+  return request<void>(`/api/playlists/${id}`, { method: "DELETE" }, token);
+}
+
+export async function addPlaylistFile(token: string, playlistId: number, fileId: number) {
+  return request<PlaylistDetail>(
+    `/api/playlists/${playlistId}/files`,
+    {
+      method: "POST",
+      body: JSON.stringify({ fileId })
+    },
+    token
+  );
+}
+
+export async function removePlaylistFile(token: string, playlistId: number, fileId: number) {
+  return request<PlaylistDetail>(`/api/playlists/${playlistId}/files/${fileId}`, { method: "DELETE" }, token);
+}
+
 export async function getDrives(token: string) {
   return request<DrivesResult>("/api/drives", {}, token);
 }
@@ -318,4 +388,8 @@ export function fileContentUrl(id: number) {
 
 export function fileThumbnailUrl(id: number) {
   return `${API_URL}/api/files/${id}/thumbnail`;
+}
+
+export function fileArtworkUrl(id: number) {
+  return `${API_URL}/api/files/${id}/artwork`;
 }

@@ -63,6 +63,7 @@ import {
   updateUser,
   uploadFile
 } from "./src/api";
+import { MusicScreen } from "./src/music";
 import { clearToken, getSavedToken, saveToken } from "./src/storage";
 import {
   DEFAULT_SYNC_SETTINGS,
@@ -738,7 +739,7 @@ function MainTabs({
       >
         {() => (
           <ScreenShell>
-            <MusicScreen user={user} />
+            <MusicScreen user={user} token={token} />
           </ScreenShell>
         )}
       </Tab.Screen>
@@ -2051,21 +2052,6 @@ function sanitizeFileName(name: string) {
   return name.replace(/[^a-zA-Z0-9._-]/g, "_");
 }
 
-function MusicScreen({ user }: { user: AuthUser }) {
-  return (
-    <View style={styles.placeholderWrap}>
-      <Text style={styles.adminTitle}>Music</Text>
-      <Text style={styles.subtitle}>Signed in as {user.username}</Text>
-
-      <View style={styles.statusPanel}>
-        <Text style={styles.panelTitle}>Coming soon</Text>
-        <Text style={styles.panelBody}>
-          Music and audio backed up on this device will appear here.
-        </Text>
-      </View>
-    </View>
-  );
-}
 
 function SettingsScreen({ user }: { user: AuthUser }) {
   const [settings, setSettings] = useState<SyncSettings>(DEFAULT_SYNC_SETTINGS);

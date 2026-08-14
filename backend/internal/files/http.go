@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"bitbites/backend/internal/auth"
@@ -191,6 +192,71 @@ func RegisterRoutes(mux *http.ServeMux, store *Store, authStore *auth.Store) {
 		w.Header().Set("Content-Type", "image/jpeg")
 		w.Header().Set("Cache-Control", "private, max-age=86400")
 		w.Write(thumb)
+	})
+
+	mux.HandleFunc("GET /api/files/{id}/artwork", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			// Same token-query fallback as the content endpoint so the music
+			// player's <Image> can load cover art without header support.
+			if queryToken := r.URL.Query().Get("token"); queryToken != "" {
+				user, err = authStore.UserByToken(queryToken)
+			}
+			if err != nil {
+				writeAuthError(w)
+				return
+			}
+		}
+
+		id, ok := parseFileID(w, r)
+		if !ok {
+			return
+		}
+
+		f, err := store.Get(user.ID, id)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				auth.WriteError(w, http.StatusNotFound, "file not found")
+				return
+			}
+			auth.WriteError(w, http.StatusInternalServerError, "could not load file")
+			return
+		}
+
+		// Serve the cached cover art when it exists, falling back to on-demand
+		// extraction so the player works before a backfill has run.
+		if cached, err := os.ReadFile(store.ArtworkPath(user.ID, id)); err == nil {
+			w.Header().Set("Content-Type", http.DetectContentType(cached))
+			w.Header().Set("Cache-Control", "private, max-age=86400")
+			w.Write(cached)
+			return
+		}
+
+		// Only audio files can have embedded artwork.
+		if !strings.HasPrefix(f.ContentType, "audio/") {
+			auth.WriteError(w, http.StatusNotFound, "no artwork for this file")
+			return
+		}
+
+		handle, _, err := store.Open(user.ID, id)
+		if err != nil {
+			auth.WriteError(w, http.StatusInternalServerError, "could not open file")
+			return
+		}
+		defer handle.Close()
+
+		meta, ok := extractMetadata(handle)
+		if !ok || !meta.hasArtwork {
+			auth.WriteError(w, http.StatusNotFound, "no artwork for this file")
+			return
+		}
+		if err := store.saveArtwork(user.ID, id, meta.picture); err != nil {
+			auth.WriteError(w, http.StatusInternalServerError, "could not cache artwork")
+			return
+		}
+		w.Header().Set("Content-Type", http.DetectContentType(meta.picture))
+		w.Header().Set("Cache-Control", "private, max-age=86400")
+		w.Write(meta.picture)
 	})
 
 	mux.HandleFunc("GET /api/files/{id}/hash", func(w http.ResponseWriter, r *http.Request) {
@@ -388,6 +454,204 @@ func RegisterRoutes(mux *http.ServeMux, store *Store, authStore *auth.Store) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
+
+	mux.HandleFunc("GET /api/playlists", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		playlists, err := store.ListPlaylists(user.ID)
+		if err != nil {
+			auth.WriteError(w, http.StatusInternalServerError, "could not list playlists")
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"playlists": playlists})
+	})
+
+	mux.HandleFunc("POST /api/playlists", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			auth.WriteError(w, http.StatusBadRequest, "invalid JSON request body")
+			return
+		}
+
+		playlist, err := store.CreatePlaylist(user.ID, req.Name)
+		if err != nil {
+			auth.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		auth.WriteJSON(w, http.StatusCreated, map[string]any{"playlist": playlist})
+	})
+
+	mux.HandleFunc("GET /api/playlists/{id}", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		id, ok := parseFileID(w, r)
+		if !ok {
+			return
+		}
+
+		playlist, err := store.GetPlaylist(user.ID, id)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				auth.WriteError(w, http.StatusNotFound, "playlist not found")
+				return
+			}
+			auth.WriteError(w, http.StatusInternalServerError, "could not load playlist")
+			return
+		}
+		tracks, err := store.PlaylistTracks(user.ID, id)
+		if err != nil {
+			auth.WriteError(w, http.StatusInternalServerError, "could not load playlist tracks")
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"playlist": playlist, "tracks": tracks})
+	})
+
+	mux.HandleFunc("PATCH /api/playlists/{id}", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		id, ok := parseFileID(w, r)
+		if !ok {
+			return
+		}
+
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			auth.WriteError(w, http.StatusBadRequest, "invalid JSON request body")
+			return
+		}
+
+		playlist, err := store.RenamePlaylist(user.ID, id, req.Name)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				auth.WriteError(w, http.StatusNotFound, "playlist not found")
+				return
+			}
+			auth.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"playlist": playlist})
+	})
+
+	mux.HandleFunc("DELETE /api/playlists/{id}", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		id, ok := parseFileID(w, r)
+		if !ok {
+			return
+		}
+
+		if err := store.DeletePlaylist(user.ID, id); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				auth.WriteError(w, http.StatusNotFound, "playlist not found")
+				return
+			}
+			auth.WriteError(w, http.StatusInternalServerError, "could not delete playlist")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("POST /api/playlists/{id}/files", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		id, ok := parseFileID(w, r)
+		if !ok {
+			return
+		}
+
+		var req struct {
+			FileID int `json:"fileId"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			auth.WriteError(w, http.StatusBadRequest, "invalid JSON request body")
+			return
+		}
+
+		if err := store.AddPlaylistFile(user.ID, id, req.FileID); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				auth.WriteError(w, http.StatusNotFound, "playlist not found")
+				return
+			}
+			auth.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writePlaylistDetail(w, store, user.ID, id)
+	})
+
+	mux.HandleFunc("DELETE /api/playlists/{id}/files/{fileId}", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		id, ok := parseFileID(w, r)
+		if !ok {
+			return
+		}
+
+		fileID, err := strconv.Atoi(r.PathValue("fileId"))
+		if err != nil || fileID <= 0 {
+			auth.WriteError(w, http.StatusBadRequest, "invalid file id")
+			return
+		}
+
+		if err := store.RemovePlaylistFile(user.ID, id, fileID); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				auth.WriteError(w, http.StatusNotFound, "playlist not found")
+				return
+			}
+			auth.WriteError(w, http.StatusInternalServerError, "could not update playlist")
+			return
+		}
+		writePlaylistDetail(w, store, user.ID, id)
+	})
+}
+
+// writePlaylistDetail writes a playlist and its ordered tracks; used after
+// add/remove track so the client can update in place.
+func writePlaylistDetail(w http.ResponseWriter, store *Store, userID, playlistID int) {
+	playlist, err := store.GetPlaylist(userID, playlistID)
+	if err != nil {
+		auth.WriteError(w, http.StatusInternalServerError, "could not load playlist")
+		return
+	}
+	tracks, err := store.PlaylistTracks(userID, playlistID)
+	if err != nil {
+		auth.WriteError(w, http.StatusInternalServerError, "could not load playlist tracks")
+		return
+	}
+	auth.WriteJSON(w, http.StatusOK, map[string]any{"playlist": playlist, "tracks": tracks})
 }
 
 // thumbnailMaxDimension is the longest side (in pixels) of generated

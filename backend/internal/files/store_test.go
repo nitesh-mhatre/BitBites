@@ -327,6 +327,185 @@ func TestDrivesReportsOnlineStatus(t *testing.T) {
 	}
 }
 
+func TestPlaylistCRUD(t *testing.T) {
+	store := newTestStore(t)
+
+	// A playlist needs a non-empty name.
+	if _, err := store.CreatePlaylist(1, "  "); err == nil {
+		t.Fatal("expected error for blank playlist name")
+	}
+
+	p, err := store.CreatePlaylist(1, "Road Trip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.ID == 0 || p.Name != "Road Trip" || p.TrackCount != 0 {
+		t.Fatalf("unexpected playlist: %+v", p)
+	}
+
+	playlists, err := store.ListPlaylists(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(playlists) != 1 || playlists[0].Name != "Road Trip" {
+		t.Fatalf("unexpected list: %+v", playlists)
+	}
+
+	renamed, err := store.RenamePlaylist(1, p.ID, "Highway")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if renamed.Name != "Highway" {
+		t.Fatalf("expected renamed playlist, got %+v", renamed)
+	}
+
+	// Other users cannot see, rename, or delete it.
+	if _, err := store.ListPlaylists(2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetPlaylist(2, p.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for cross-user get, got %v", err)
+	}
+	if _, err := store.RenamePlaylist(2, p.ID, "x"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for cross-user rename, got %v", err)
+	}
+	if err := store.DeletePlaylist(2, p.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for cross-user delete, got %v", err)
+	}
+
+	if err := store.DeletePlaylist(1, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetPlaylist(1, p.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected playlist gone after delete, got %v", err)
+	}
+}
+
+func TestPlaylistTracks(t *testing.T) {
+	store := newTestStore(t)
+
+	songA, err := store.Create(1, "song-a.mp3", "audio/mpeg", 0, strings.NewReader("bytes a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	songB, err := store.Create(1, "song-b.mp3", "audio/mpeg", 0, strings.NewReader("bytes b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A file from another user must never be addable to this playlist.
+	songForeign, err := store.Create(2, "foreign.mp3", "audio/mpeg", 0, strings.NewReader("bytes f"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := store.CreatePlaylist(1, "Mix")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Adding the same file twice keeps a single copy in the playlist.
+	if err := store.AddPlaylistFile(1, p.ID, songA.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddPlaylistFile(1, p.ID, songA.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddPlaylistFile(1, p.ID, songB.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cross-user or missing files are rejected.
+	if err := store.AddPlaylistFile(1, p.ID, songForeign.ID); err == nil {
+		t.Fatal("expected error adding a foreign file")
+	}
+	if err := store.AddPlaylistFile(1, p.ID, 9999); err == nil {
+		t.Fatal("expected error adding a missing file")
+	}
+	if err := store.AddPlaylistFile(2, p.ID, songA.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound adding to foreign playlist, got %v", err)
+	}
+
+	tracks, err := store.PlaylistTracks(1, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tracks) != 2 {
+		t.Fatalf("expected 2 tracks, got %+v", tracks)
+	}
+	if tracks[0].Name != "song-a.mp3" || tracks[0].Position != 1 {
+		t.Fatalf("unexpected first track: %+v", tracks[0])
+	}
+	if tracks[1].Name != "song-b.mp3" || tracks[1].Position != 2 {
+		t.Fatalf("unexpected second track: %+v", tracks[1])
+	}
+
+	// Track counts are reflected on the playlist record.
+	detail, err := store.GetPlaylist(1, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.TrackCount != 2 {
+		t.Fatalf("expected track count 2, got %d", detail.TrackCount)
+	}
+
+	// Removing a track leaves the other in place.
+	if err := store.RemovePlaylistFile(1, p.ID, songA.ID); err != nil {
+		t.Fatal(err)
+	}
+	tracks, err = store.PlaylistTracks(1, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tracks) != 1 || tracks[0].Name != "song-b.mp3" {
+		t.Fatalf("unexpected tracks after remove: %+v", tracks)
+	}
+
+	// Deleting a file cleans it out of every playlist that referenced it.
+	if err := store.AddPlaylistFile(1, p.ID, songA.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Delete(1, songA.ID); err != nil {
+		t.Fatal(err)
+	}
+	tracks, err = store.PlaylistTracks(1, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tracks) != 1 || tracks[0].Name != "song-b.mp3" {
+		t.Fatalf("expected deleted file gone from playlist, got %+v", tracks)
+	}
+}
+
+func TestDeleteUserDataClearsPlaylists(t *testing.T) {
+	store := newTestStore(t)
+	song, err := store.Create(1, "song.mp3", "audio/mpeg", 0, strings.NewReader("bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := store.CreatePlaylist(1, "Mine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddPlaylistFile(1, p.ID, song.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Another user's playlist survives.
+	other, err := store.CreatePlaylist(2, "Theirs")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.DeleteUserData(1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetPlaylist(1, p.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected user 1 playlists cleared, got %v", err)
+	}
+	if _, err := store.GetPlaylist(2, other.ID); err != nil {
+		t.Fatalf("expected user 2 playlist to survive, got %v", err)
+	}
+}
+
 func TestCreateRejectsOversizedFile(t *testing.T) {
 	store := newTestStore(t)
 	old := MaxUploadBytes

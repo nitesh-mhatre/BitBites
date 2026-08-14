@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -50,9 +51,19 @@ func doRequest(mux *http.ServeMux, method, path, token string, body string) *htt
 
 func uploadFile(t *testing.T, mux *http.ServeMux, token, name, content string) File {
 	t.Helper()
+	return uploadFileWithType(t, mux, token, name, "application/octet-stream", content)
+}
+
+// uploadFileWithType is uploadFile with an explicit part Content-Type, needed
+// by tests that exercise content-type dependent behavior (audio metadata).
+func uploadFileWithType(t *testing.T, mux *http.ServeMux, token, name, contentType, content string) File {
+	t.Helper()
 	var body bytes.Buffer
 	w := multipart.NewWriter(&body)
-	fw, err := w.CreateFormFile("file", name)
+	h := make(textproto.MIMEHeader)
+	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, name))
+	h.Set("Content-Type", contentType)
+	fw, err := w.CreatePart(h)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -497,6 +508,139 @@ func TestFoldersAreUserScoped(t *testing.T) {
 
 	// Every folder route requires auth.
 	if rr := doRequest(mux, "GET", "/api/folders", "", ""); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", rr.Code)
+	}
+}
+
+func TestPlaylistRoutes(t *testing.T) {
+	authStore, _, mux := newTestServer(t)
+	if _, err := authStore.Register("admin", "password123", nil); err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := authStore.Login("admin", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	song := uploadFile(t, mux, token, "song.mp3", "audio-bytes")
+
+	// Create, list, rename.
+	if rr := doRequest(mux, "POST", "/api/playlists", token, `{"name":""}`); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for blank name, got %d", rr.Code)
+	}
+	rr := doRequest(mux, "POST", "/api/playlists", token, `{"name":"Road Trip"}`)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var created struct {
+		Playlist Playlist `json:"playlist"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+
+	rr = doRequest(mux, "GET", "/api/playlists", token, "")
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "Road Trip") {
+		t.Fatalf("expected playlist in list, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	rr = doRequest(mux, "PATCH", fmt.Sprintf("/api/playlists/%d", created.Playlist.ID), token, `{"name":"Highway"}`)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "Highway") {
+		t.Fatalf("expected renamed playlist, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Add a track, confirm it shows up in the detail, then remove it.
+	if rr := doRequest(mux, "POST", fmt.Sprintf("/api/playlists/%d/files", created.Playlist.ID), token, fmt.Sprintf(`{"fileId":%d}`, song.ID)); rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 adding track, got %d: %s", rr.Code, rr.Body.String())
+	}
+	rr = doRequest(mux, "GET", fmt.Sprintf("/api/playlists/%d", created.Playlist.ID), token, "")
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "song.mp3") {
+		t.Fatalf("expected track in detail, got %d %s", rr.Code, rr.Body.String())
+	}
+	var detail struct {
+		Playlist Playlist        `json:"playlist"`
+		Tracks   []PlaylistTrack `json:"tracks"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.Playlist.TrackCount != 1 || len(detail.Tracks) != 1 || detail.Tracks[0].Position != 1 {
+		t.Fatalf("unexpected detail: %+v", detail)
+	}
+
+	if rr := doRequest(mux, "DELETE", fmt.Sprintf("/api/playlists/%d/files/%d", created.Playlist.ID, song.ID), token, ""); rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 removing track, got %d", rr.Code)
+	}
+	rr = doRequest(mux, "GET", fmt.Sprintf("/api/playlists/%d", created.Playlist.ID), token, "")
+	if rr.Code != http.StatusOK || strings.Contains(rr.Body.String(), "song.mp3") {
+		t.Fatalf("expected track removed, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Adding a missing file is rejected, and unknown playlists are 404s.
+	if rr := doRequest(mux, "POST", fmt.Sprintf("/api/playlists/%d/files", created.Playlist.ID), token, `{"fileId":9999}`); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 adding missing file, got %d", rr.Code)
+	}
+	if rr := doRequest(mux, "GET", "/api/playlists/9999", token, ""); rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", rr.Code)
+	}
+	if rr := doRequest(mux, "DELETE", "/api/playlists/9999", token, ""); rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 deleting unknown playlist, got %d", rr.Code)
+	}
+
+	// Delete the playlist.
+	if rr := doRequest(mux, "DELETE", fmt.Sprintf("/api/playlists/%d", created.Playlist.ID), token, ""); rr.Code != http.StatusNoContent {
+		t.Fatalf("expected 204, got %d", rr.Code)
+	}
+	if rr := doRequest(mux, "GET", "/api/playlists", token, ""); rr.Code != http.StatusOK || strings.Contains(rr.Body.String(), "Highway") {
+		t.Fatalf("expected playlist gone, got %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestPlaylistsAreUserScoped(t *testing.T) {
+	authStore, _, mux := newTestServer(t)
+	if _, err := authStore.Register("admin", "password123", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authStore.Register("bob", "password123", &auth.User{ID: 1, Username: "admin", IsAdmin: true}); err != nil {
+		t.Fatal(err)
+	}
+	adminToken, _, err := authStore.Login("admin", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobToken, _, err := authStore.Login("bob", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rr := doRequest(mux, "POST", "/api/playlists", adminToken, `{"name":"Private Mix"}`)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", rr.Code)
+	}
+	var created struct {
+		Playlist Playlist `json:"playlist"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bob sees no playlists and cannot touch admin's.
+	rr = doRequest(mux, "GET", "/api/playlists", bobToken, "")
+	if rr.Code != http.StatusOK || strings.Contains(rr.Body.String(), "Private Mix") {
+		t.Fatalf("bob's playlist list leaked admin's playlist: %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := doRequest(mux, "GET", fmt.Sprintf("/api/playlists/%d", created.Playlist.ID), bobToken, ""); rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for bob, got %d", rr.Code)
+	}
+
+	// Bob cannot add his own file to admin's playlist.
+	bobSong := uploadFile(t, mux, bobToken, "bob.mp3", "bob-audio")
+	if rr := doRequest(mux, "POST", fmt.Sprintf("/api/playlists/%d/files", created.Playlist.ID), bobToken, fmt.Sprintf(`{"fileId":%d}`, bobSong.ID)); rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 adding to admin's playlist, got %d", rr.Code)
+	}
+
+	// Playlist routes require auth.
+	if rr := doRequest(mux, "GET", "/api/playlists", "", ""); rr.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401, got %d", rr.Code)
 	}
 }
