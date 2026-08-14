@@ -585,20 +585,12 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
     }
   }
 
-  function serverPhotoSource(file: BackedUpFile) {
-    const uri = fileContentUrl(file.id);
-    if (Platform.OS === "web") {
-      return { uri: `${uri}?token=${encodeURIComponent(token)}` };
-    }
-    return { uri, headers: { Authorization: `Bearer ${token}` } };
-  }
-
+  // Auth for <Image> is carried in the URL (?token=) on every platform: the
+  // native image loader cannot always attach custom Authorization headers, but
+  // the backend accepts the token query parameter for content and thumbnails.
   function serverThumbSource(file: BackedUpFile) {
     const uri = fileThumbnailUrl(file.id);
-    if (Platform.OS === "web") {
-      return { uri: `${uri}?token=${encodeURIComponent(token)}` };
-    }
-    return { uri, headers: { Authorization: `Bearer ${token}` } };
+    return { uri: `${uri}?token=${encodeURIComponent(token)}` };
   }
 
   function openServerPhoto(file: BackedUpFile) {
@@ -861,15 +853,7 @@ function touchesDistance(event: GestureResponderEvent) {
   return Math.hypot(first.pageX - second.pageX, first.pageY - second.pageY);
 }
 
-function ZoomableImage({
-  source,
-  onTap,
-  fallbackHeaders
-}: {
-  source: ImageSourcePropType;
-  onTap: () => void;
-  fallbackHeaders?: Record<string, string>;
-}) {
+function ZoomableImage({ source, onTap }: { source: ImageSourcePropType; onTap: () => void }) {
   const [scale, setScale] = useState(1);
   const [translate, setTranslate] = useState({ x: 0, y: 0 });
   const [status, setStatus] = useState<"loading" | "loaded" | "error">("loading");
@@ -896,7 +880,7 @@ function ZoomableImage({
       return;
     }
     try {
-      const response = await fetch(uri, fallbackHeaders ? { headers: fallbackHeaders } : undefined);
+      const response = await fetch(uri);
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`);
       }
@@ -1093,10 +1077,7 @@ function PhotoViewer({
   function sourceFor(item: ViewerPhoto): ImageSourcePropType {
     if (item.kind === "server") {
       const uri = fileContentUrl(item.file.id);
-      if (Platform.OS === "web") {
-        return { uri: `${uri}?token=${encodeURIComponent(token)}` };
-      }
-      return { uri, headers: { Authorization: `Bearer ${token}` } };
+      return { uri: `${uri}?token=${encodeURIComponent(token)}` };
     }
     return { uri: item.photo.displayUri ?? item.photo.uri };
   }
@@ -1120,15 +1101,7 @@ function PhotoViewer({
         >
           {photos.map((item, pageIndex) => (
             <View key={pageIndex} style={[styles.viewerPage, { width, height }]}>
-              <ZoomableImage
-                fallbackHeaders={
-                  item.kind === "server" && Platform.OS !== "web"
-                    ? { Authorization: `Bearer ${token}` }
-                    : undefined
-                }
-                onTap={onClose}
-                source={sourceFor(item)}
-              />
+              <ZoomableImage onTap={onClose} source={sourceFor(item)} />
             </View>
           ))}
         </ScrollView>
