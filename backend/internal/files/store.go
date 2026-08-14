@@ -1,7 +1,9 @@
 package files
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -24,13 +26,16 @@ var (
 	ErrQuotaExceeded = errors.New("storage quota exceeded")
 )
 
-// File is the public metadata record for a stored upload.
+// File is the public metadata record for a stored upload. SHA256 is the
+// lowercase hex digest of the stored bytes, computed at upload time and
+// re-verified on demand so clients can confirm the file arrived intact.
 type File struct {
 	ID          int       `json:"id"`
 	UserID      int       `json:"userId"`
 	Name        string    `json:"name"`
 	ContentType string    `json:"contentType"`
 	Size        int64     `json:"size"`
+	SHA256      string    `json:"sha256"`
 	CreatedAt   time.Time `json:"createdAt"`
 }
 
@@ -46,6 +51,8 @@ var migrations = []string{
 		created_at   TEXT    NOT NULL
 	);
 	CREATE INDEX IF NOT EXISTS idx_files_user_id ON files(user_id);`,
+	// v2: SHA-256 digest of the stored bytes for upload verification.
+	`ALTER TABLE files ADD COLUMN sha256 TEXT NOT NULL DEFAULT '';`,
 }
 
 // Store persists uploaded file metadata in SQLite and their bytes under
@@ -76,6 +83,10 @@ func NewStore(dbPath, dataRoot string) (*Store, error) {
 
 	store := &Store{db: db, dataRoot: dataRoot}
 	if err := store.migrate(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := store.backfillHashes(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -141,7 +152,8 @@ func (s *Store) Create(userID int, name, contentType string, quotaMB int, src io
 	}
 	defer os.Remove(tmp.Name())
 
-	written, err := io.Copy(tmp, io.LimitReader(src, MaxUploadBytes+1))
+	hasher := sha256.New()
+	written, err := io.Copy(io.MultiWriter(tmp, hasher), io.LimitReader(src, MaxUploadBytes+1))
 	if err != nil {
 		tmp.Close()
 		return File{}, err
@@ -171,10 +183,12 @@ func (s *Store) Create(userID int, name, contentType string, quotaMB int, src io
 		return File{}, err
 	}
 
+	sum := hex.EncodeToString(hasher.Sum(nil))
+
 	now := time.Now().UTC()
 	res, err := s.db.Exec(
-		"INSERT INTO files (user_id, name, content_type, size, created_at) VALUES (?, ?, ?, ?, ?)",
-		userID, name, contentType, written, formatTime(now),
+		"INSERT INTO files (user_id, name, content_type, size, sha256, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+		userID, name, contentType, written, sum, formatTime(now),
 	)
 	if err != nil {
 		return File{}, err
@@ -195,6 +209,7 @@ func (s *Store) Create(userID int, name, contentType string, quotaMB int, src io
 		Name:        name,
 		ContentType: contentType,
 		Size:        written,
+		SHA256:      sum,
 		CreatedAt:   now,
 	}, nil
 }
@@ -202,7 +217,7 @@ func (s *Store) Create(userID int, name, contentType string, quotaMB int, src io
 // ListByUser returns the user's files, newest first.
 func (s *Store) ListByUser(userID int) ([]File, error) {
 	rows, err := s.db.Query(
-		"SELECT id, user_id, name, content_type, size, created_at FROM files WHERE user_id = ? ORDER BY id DESC",
+		"SELECT id, user_id, name, content_type, size, sha256, created_at FROM files WHERE user_id = ? ORDER BY id DESC",
 		userID,
 	)
 	if err != nil {
@@ -214,7 +229,7 @@ func (s *Store) ListByUser(userID int) ([]File, error) {
 	for rows.Next() {
 		var f File
 		var createdAt string
-		if err := rows.Scan(&f.ID, &f.UserID, &f.Name, &f.ContentType, &f.Size, &createdAt); err != nil {
+		if err := rows.Scan(&f.ID, &f.UserID, &f.Name, &f.ContentType, &f.Size, &f.SHA256, &createdAt); err != nil {
 			return nil, err
 		}
 		parsed, err := time.Parse(time.RFC3339Nano, createdAt)
@@ -230,7 +245,7 @@ func (s *Store) ListByUser(userID int) ([]File, error) {
 // Get returns metadata for one of the user's files.
 func (s *Store) Get(userID, id int) (File, error) {
 	return s.fileFromQuery(
-		"SELECT id, user_id, name, content_type, size, created_at FROM files WHERE id = ? AND user_id = ?",
+		"SELECT id, user_id, name, content_type, size, sha256, created_at FROM files WHERE id = ? AND user_id = ?",
 		id, userID,
 	)
 }
@@ -271,6 +286,77 @@ func (s *Store) Delete(userID, id int) (bool, error) {
 	return true, nil
 }
 
+// backfillHashes computes and stores the SHA-256 digest for any file record
+// that predates the sha256 column (migration v2). Files whose bytes are
+// missing are left with an empty hash so they surface as unverifiable rather
+// than silently "verified".
+func (s *Store) backfillHashes() error {
+	rows, err := s.db.Query("SELECT id, user_id FROM files WHERE sha256 = ''")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	var ids []int
+	var userIDs []int
+	for rows.Next() {
+		var id, userID int
+		if err := rows.Scan(&id, &userID); err != nil {
+			return err
+		}
+		ids = append(ids, id)
+		userIDs = append(userIDs, userID)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for i, id := range ids {
+		hash, err := s.hashOnDisk(userIDs[i], id)
+		if err != nil {
+			continue // missing or unreadable bytes: leave empty for now
+		}
+		if _, err := s.db.Exec("UPDATE files SET sha256 = ? WHERE id = ?", hash, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// hashOnDisk computes the SHA-256 digest of the file's bytes on disk.
+func (s *Store) hashOnDisk(userID, id int) (string, error) {
+	handle, err := os.Open(s.diskPath(userID, id))
+	if err != nil {
+		return "", err
+	}
+	defer handle.Close()
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, handle); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+// Verify recomputes the SHA-256 digest of the file's bytes on disk and
+// reports whether it matches the digest recorded at upload time. A file with
+// no recorded digest (legacy record whose backfill could not read the bytes)
+// is reported as verified=false so callers never mistake a missing hash for a
+// good one.
+func (s *Store) Verify(userID, id int) (File, bool, error) {
+	f, err := s.Get(userID, id)
+	if err != nil {
+		return File{}, false, err
+	}
+	hash, err := s.hashOnDisk(userID, id)
+	if errors.Is(err, os.ErrNotExist) {
+		return File{}, false, ErrNotFound
+	}
+	if err != nil {
+		return File{}, false, err
+	}
+	return f, f.SHA256 != "" && hash == f.SHA256, nil
+}
+
 func (s *Store) usedBytes(userID int) (int64, error) {
 	var total int64
 	if err := s.db.QueryRow("SELECT COALESCE(SUM(size), 0) FROM files WHERE user_id = ?", userID).Scan(&total); err != nil {
@@ -282,7 +368,7 @@ func (s *Store) usedBytes(userID int) (int64, error) {
 func (s *Store) fileFromQuery(query string, args ...any) (File, error) {
 	var f File
 	var createdAt string
-	err := s.db.QueryRow(query, args...).Scan(&f.ID, &f.UserID, &f.Name, &f.ContentType, &f.Size, &createdAt)
+	err := s.db.QueryRow(query, args...).Scan(&f.ID, &f.UserID, &f.Name, &f.ContentType, &f.Size, &f.SHA256, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return File{}, ErrNotFound
 	}

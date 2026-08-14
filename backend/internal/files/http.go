@@ -166,6 +166,30 @@ func RegisterRoutes(mux *http.ServeMux, store *Store, authStore *auth.Store) {
 		w.Write(thumb)
 	})
 
+	mux.HandleFunc("GET /api/files/{id}/hash", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		id, ok := parseFileID(w, r)
+		if !ok {
+			return
+		}
+
+		f, verified, err := store.Verify(user.ID, id)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				auth.WriteError(w, http.StatusNotFound, "file not found")
+				return
+			}
+			auth.WriteError(w, http.StatusInternalServerError, "could not verify file")
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"file": f, "verified": verified})
+	})
+
 	mux.HandleFunc("DELETE /api/files/{id}", func(w http.ResponseWriter, r *http.Request) {
 		user, err := auth.UserFromRequest(r, authStore)
 		if err != nil {

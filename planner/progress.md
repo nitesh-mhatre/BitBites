@@ -4,6 +4,10 @@
 
 Status: `In Progress`
 
+- Implemented BB-010: SHA-256 upload verification.
+- Backend: files store computes a SHA-256 digest while streaming each upload (no extra disk pass) and stores it in a new `sha256` column (migration v2); legacy records get backfilled on store open. New `GET /api/files/{id}/hash` endpoint recomputes the digest from disk and returns `{ file, verified }`, user-scoped like every other file route. `sha256` is now part of every file record (upload/list/hash).
+- Frontend: `BackedUpFile` gains `sha256`; added a `getFileHash` helper.
+- Verified with `go test ./...`, `go vet`, `tsc --noEmit`, and a live server smoke test (upload digest matches `sha256sum`, verify returns true, and the pre-existing v1 `files.db` migrates and boots cleanly).
 - Implemented BB-007: backup job queue.
 - Backend: new `internal/backup` package (SQLite metadata in `data/backups.db`). Job statuses (queued/running/completed/failed) and item statuses (pending/processing/completed/failed) with per-item error messages. Endpoints `POST /api/backups` (enqueue with item list) and `GET /api/backups` / `GET /api/backups/{id}` (job list with progress counts + detail with items), all bearer-token scoped to the requesting user.
 - Worker: placeholder loop claims one queued job at a time and walks items sequentially (low concurrency for the Pi), marking each item completed; a `ProcessItem` hook is where real backup logic plugs in later. On startup, in-flight jobs/items are reset to queued/pending so interrupted backups resume, and completed items are skipped.

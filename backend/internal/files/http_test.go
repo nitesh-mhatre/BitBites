@@ -2,6 +2,8 @@ package files
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -239,6 +241,47 @@ func TestThumbnailFallsBackForNonImages(t *testing.T) {
 	}
 	if rr.Body.String() != "just text" {
 		t.Fatalf("expected original bytes fallback, got %q", rr.Body.String())
+	}
+}
+
+func TestHashEndpointVerifiesUpload(t *testing.T) {
+	authStore, _, mux := newTestServer(t)
+	if _, err := authStore.Register("admin", "password123", nil); err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := authStore.Login("admin", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	created := uploadFile(t, mux, token, "note.txt", "abc")
+
+	rr := doRequest(mux, "GET", fmt.Sprintf("/api/files/%d/hash", created.ID), token, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var result struct {
+		File     File `json:"file"`
+		Verified bool `json:"verified"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if !result.Verified {
+		t.Fatal("expected upload to verify as intact")
+	}
+	sum := sha256.Sum256([]byte("abc"))
+	expected := hex.EncodeToString(sum[:])
+	if result.File.SHA256 != expected {
+		t.Fatalf("expected sha256 %q, got %q", expected, result.File.SHA256)
+	}
+
+	// The hash endpoint requires auth and is user-scoped.
+	if rr := doRequest(mux, "GET", fmt.Sprintf("/api/files/%d/hash", created.ID), "", ""); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", rr.Code)
+	}
+	if rr := doRequest(mux, "GET", "/api/files/999/hash", token, ""); rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing file, got %d", rr.Code)
 	}
 }
 

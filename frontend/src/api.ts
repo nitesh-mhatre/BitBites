@@ -27,7 +27,13 @@ export type BackedUpFile = {
   name: string;
   contentType: string;
   size: number;
+  sha256: string;
   createdAt: string;
+};
+
+export type FileHashResult = {
+  file: BackedUpFile;
+  verified: boolean;
 };
 
 declare const process: {
@@ -180,6 +186,10 @@ export async function uploadFile(
     );
   }
   return created;
+}
+
+export async function getFileHash(token: string, id: number) {
+  return request<FileHashResult>(`/api/files/${id}/hash`, {}, token);
 }
 
 export async function deleteFile(token: string, id: number) {

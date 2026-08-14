@@ -35,7 +35,7 @@ Status: `In Progress`
 - [x] Define file metadata model.
 - [x] Add upload endpoint.
 - [x] Store uploaded files under safe generated paths.
-- [ ] Add SHA-256 verification.
+- [x] Add SHA-256 verification.
 - [x] Add resumable/in-progress states.
 
 ## Milestone 4: Gallery MVP

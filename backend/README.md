@@ -35,9 +35,10 @@ Uploaded file metadata lives in `backend/data/files.db`, and file bytes are stor
 
 ## Files API (bearer token required, scoped to the current user)
 
-- `POST /api/files` uploads a file as a `multipart/form-data` field named `file`. Returns the stored file record. A per-user `storageQuotaMB` (0 = unlimited) is enforced, and a single upload is capped at 1 GiB.
+- `POST /api/files` uploads a file as a `multipart/form-data` field named `file`. Returns the stored file record, including the SHA-256 digest of the stored bytes. A per-user `storageQuotaMB` (0 = unlimited) is enforced, and a single upload is capped at 1 GiB.
 - `GET /api/files` lists the current user's files (newest first).
 - `GET /api/files/{id}/content` streams the file bytes (`Content-Type` from the upload). On web, a `?token=` query parameter is accepted as an alternative to the Authorization header so `<img>` tags can load authenticated content.
+- `GET /api/files/{id}/hash` recomputes the file's SHA-256 digest from disk and returns `{ file, verified }`, where `verified` is true only when the stored bytes still match the digest recorded at upload time.
 - `DELETE /api/files/{id}` deletes the file and its bytes.
 
 ## File record
@@ -49,6 +50,7 @@ Uploaded file metadata lives in `backend/data/files.db`, and file bytes are stor
   "name": "photo.jpg",
   "contentType": "image/jpeg",
   "size": 12345,
+  "sha256": "b1f5...",
   "createdAt": "2026-08-13T18:51:17.544744162Z"
 }
 ```

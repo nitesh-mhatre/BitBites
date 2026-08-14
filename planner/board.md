@@ -17,6 +17,7 @@
 - [BB-005 Admin User Management](tasks/BB-005-admin-user-management.md)
 - [BB-007 Backup Job Queue](tasks/BB-007-backup-job-queue.md)
 - [BB-009 Admin User Editing & Storage Quota](tasks/BB-009-admin-user-editing.md)
+- [BB-010 SHA-256 Upload Verification](tasks/BB-010-sha256-verification.md)
 
 ## Backlog
 

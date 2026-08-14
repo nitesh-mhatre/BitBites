@@ -2,6 +2,8 @@ package files
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -88,6 +90,85 @@ func TestCreateEnforcesQuota(t *testing.T) {
 	// The 1 MiB quota is now exceeded by a second ~900 KiB file.
 	if _, err := store.Create(1, "b.bin", "application/octet-stream", 1, strings.NewReader(strings.Repeat("x", 900*1024))); !errors.Is(err, ErrQuotaExceeded) {
 		t.Fatalf("expected ErrQuotaExceeded, got %v", err)
+	}
+}
+
+func TestCreateStoresSHA256(t *testing.T) {
+	store := newTestStore(t)
+
+	// "abc" has a well-known SHA-256 digest, so a mismatch is obvious.
+	const content = "abc"
+	f, err := store.Create(1, "note.txt", "text/plain", 0, strings.NewReader(content))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(content))
+	expected := hex.EncodeToString(sum[:])
+	if f.SHA256 != expected {
+		t.Fatalf("expected sha256 %q, got %q", expected, f.SHA256)
+	}
+
+	// The stored record must expose the same digest.
+	stored, err := store.Get(1, f.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.SHA256 != expected {
+		t.Fatalf("expected stored sha256 %q, got %q", expected, stored.SHA256)
+	}
+}
+
+func TestVerifyDetectsCorruption(t *testing.T) {
+	store := newTestStore(t)
+
+	f, err := store.Create(1, "note.txt", "text/plain", 0, strings.NewReader("original bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Intact file verifies.
+	if _, verified, err := store.Verify(1, f.ID); err != nil || !verified {
+		t.Fatalf("expected intact file to verify, got verified=%v err=%v", verified, err)
+	}
+
+	// Corrupt the bytes on disk; verification must now fail.
+	if err := os.WriteFile(store.diskPath(1, f.ID), []byte("tampered bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, verified, err := store.Verify(1, f.ID); err != nil || verified {
+		t.Fatalf("expected corrupted file to fail verification, got verified=%v err=%v", verified, err)
+	}
+
+	// Cross-user verification is denied like every other access.
+	if _, _, err := store.Verify(2, f.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for cross-user verify, got %v", err)
+	}
+}
+
+func TestBackfillHashesLegacyRecords(t *testing.T) {
+	store := newTestStore(t)
+
+	f, err := store.Create(1, "note.txt", "text/plain", 0, strings.NewReader("legacy bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a record created before migration v2: erase its stored hash.
+	if _, err := store.db.Exec("UPDATE files SET sha256 = '' WHERE id = ?", f.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.backfillHashes(); err != nil {
+		t.Fatal(err)
+	}
+
+	sum := sha256.Sum256([]byte("legacy bytes"))
+	expected := hex.EncodeToString(sum[:])
+	stored, err := store.Get(1, f.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.SHA256 != expected {
+		t.Fatalf("expected backfilled sha256 %q, got %q", expected, stored.SHA256)
 	}
 }
 
