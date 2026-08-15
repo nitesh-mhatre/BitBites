@@ -3,7 +3,8 @@ import { setAudioModeAsync, useAudioPlayer, useAudioPlayerStatus } from "expo-au
 import * as DocumentPicker from "expo-document-picker";
 import { File, Paths } from "expo-file-system";
 import * as Sharing from "expo-sharing";
-import { useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -267,9 +268,60 @@ function Slider({
   );
 }
 
+/**
+ * MiniPlayer — a tiny floating "now playing" bar shared across tabs.
+ *
+ * MusicScreen owns the actual AudioPlayer; it publishes the current track and
+ * playing state through this context and registers play/pause + next controls
+ * so the bar (rendered in the tab shell) can drive playback from any screen.
+ */
+export type MiniPlayerState = {
+  track: BackedUpFile | null;
+  playing: boolean;
+  queueTitle: string;
+};
+
+type MiniPlayerControls = {
+  toggle: () => void;
+  next: () => void;
+};
+
+type MiniPlayerContextValue = {
+  state: MiniPlayerState;
+  updateState: (state: MiniPlayerState) => void;
+  controls: MiniPlayerControls | null;
+  setControls: (controls: MiniPlayerControls | null) => void;
+};
+
+const MiniPlayerContext = createContext<MiniPlayerContextValue | undefined>(undefined);
+
+export function MiniPlayerProvider({ children }: { children: ReactNode }) {
+  const [state, setState] = useState<MiniPlayerState>({
+    track: null,
+    playing: false,
+    queueTitle: ""
+  });
+  const [controls, setControls] = useState<MiniPlayerControls | null>(null);
+  const value = useMemo<MiniPlayerContextValue>(
+    () => ({ state, updateState: setState, controls, setControls }),
+    [state, controls]
+  );
+  return <MiniPlayerContext.Provider value={value}>{children}</MiniPlayerContext.Provider>;
+}
+
+/** Access the shared now-playing state and registered player controls. */
+export function useMiniPlayer(): MiniPlayerContextValue {
+  const context = useContext(MiniPlayerContext);
+  if (!context) {
+    throw new Error("useMiniPlayer must be used within a MiniPlayerProvider");
+  }
+  return context;
+}
+
 export function MusicScreen({ user, token }: { user: AuthUser; token: string }) {
   const { styles, theme } = useThemeStyles(createStyles);
   const { width } = useWindowDimensions();
+  const { updateState, setControls } = useMiniPlayer();
 
   // Server data.
   const [files, setFiles] = useState<BackedUpFile[]>([]);
@@ -317,6 +369,24 @@ export function MusicScreen({ user, token }: { user: AuthUser; token: string }) 
       // Web and unsupported platforms simply ignore audio mode.
     });
   }, []);
+
+  // Publish now-playing state to the shared mini player bar.
+  useEffect(() => {
+    const track = currentIndex !== null ? queue[currentIndex] ?? null : null;
+    updateState({ track, playing: status.playing, queueTitle });
+  }, [currentIndex, queue, queueTitle, status.playing, updateState]);
+
+  // Register stable control wrappers once; they read the latest callbacks from
+  // a ref so the mini player bar can pause/skip from any screen.
+  const miniControlsRef = useRef<MiniPlayerControls>({ toggle: () => {}, next: () => {} });
+  miniControlsRef.current = { toggle: togglePlay, next };
+  useEffect(() => {
+    setControls({
+      toggle: () => miniControlsRef.current.toggle(),
+      next: () => miniControlsRef.current.next()
+    });
+    return () => setControls(null);
+  }, [setControls]);
 
   useEffect(() => {
     Promise.all([refresh(), loadPlaylistDetail(openPlaylist?.playlist.id)])
@@ -1797,7 +1867,7 @@ const createStyles = (theme: Theme) => {
   },
   cardContent: {
     padding: 16,
-    paddingBottom: 40
+    paddingBottom: 104
   },
   artwork: {
     width: 160,

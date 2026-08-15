@@ -81,7 +81,7 @@ import {
   updateUser,
   uploadFile
 } from "./src/api";
-import { MusicScreen } from "./src/music";
+import { MiniPlayerProvider, MusicScreen, useMiniPlayer } from "./src/music";
 import { clearToken, getSavedToken, saveToken } from "./src/storage";
 import {
   Theme,
@@ -142,7 +142,9 @@ export default function App() {
   return (
     <SafeAreaProvider>
       <ThemeProvider>
-        <AppContent />
+        <MiniPlayerProvider>
+          <AppContent />
+        </MiniPlayerProvider>
       </ThemeProvider>
     </SafeAreaProvider>
   );
@@ -265,8 +267,11 @@ function AuthScreen({
     >
       <ScrollView contentContainerStyle={styles.authScroll} keyboardShouldPersistTaps="handled">
         <View style={styles.brandBlock}>
+          <View style={styles.authDecorRing} />
+          <View style={styles.authDecorRingSmall} />
           <View style={styles.logoBadge}>
-            <Text style={styles.logoText}>BB</Text>
+            <View style={styles.logoBadgeAccent} />
+            <Text style={styles.logoText}>B</Text>
           </View>
           <Text style={styles.brand}>BitBites</Text>
           <Text style={styles.subtitle}>
@@ -1168,6 +1173,62 @@ function ScreenShell({ children }: { children: React.ReactNode }) {
   return <SafeAreaView edges={["top"]} style={styles.safeArea}>{children}</SafeAreaView>;
 }
 
+// MiniPlayerBar is the floating "now playing" bar from the design reference: a
+// dark pill that sits above the tab bar and lets the user pause/skip the
+// current track from any screen. It appears once a track is playing and hides
+// when playback stops.
+function MiniPlayerBar() {
+  const { state, controls } = useMiniPlayer();
+  const navigation = useNavigation<any>();
+  const insets = useSafeAreaInsets();
+  const { styles } = useThemeStyles(createStyles);
+
+  if (!state.track) {
+    return null;
+  }
+
+  return (
+    <View style={[styles.miniPlayerWrap, { bottom: 64 + insets.bottom + 10 }]}>
+      <Pressable
+        accessibilityLabel="Open music player"
+        accessibilityRole="button"
+        onPress={() => navigation.navigate("Music")}
+        style={({ pressed }) => [styles.miniPlayer, pressed && styles.pressed]}
+      >
+        <View style={styles.miniPlayerArt}>
+          <Ionicons name="musical-note" color="#FFFFFF" size={18} />
+        </View>
+        <View style={styles.miniPlayerInfo}>
+          <Text numberOfLines={1} style={styles.miniPlayerTitle}>
+            {state.track.title || state.track.name}
+          </Text>
+          <Text numberOfLines={1} style={styles.miniPlayerSub}>
+            {state.track.artist || state.queueTitle || "BitBites music"}
+          </Text>
+        </View>
+        <Pressable
+          accessibilityLabel={state.playing ? "Pause" : "Play"}
+          accessibilityRole="button"
+          hitSlop={8}
+          onPress={() => controls?.toggle()}
+          style={({ pressed }) => [styles.miniPlayerButton, pressed && styles.pressed]}
+        >
+          <Ionicons name={state.playing ? "pause" : "play"} color="#FFFFFF" size={20} />
+        </Pressable>
+        <Pressable
+          accessibilityLabel="Next track"
+          accessibilityRole="button"
+          hitSlop={8}
+          onPress={() => controls?.next()}
+          style={({ pressed }) => [styles.miniPlayerButton, pressed && styles.pressed]}
+        >
+          <Ionicons name="play-skip-forward" color="#FFFFFF" size={18} />
+        </Pressable>
+      </Pressable>
+    </View>
+  );
+}
+
 // TabIcon renders the tab-bar glyph inside a soft rounded pill when the tab is
 // active, matching the BitBites mobile design language.
 function TabIcon({
@@ -1207,10 +1268,12 @@ function MainTabs({
   token: string;
   onLogout: () => Promise<void>;
 }) {
+  const { styles } = useThemeStyles(createStyles);
   const { theme } = useTheme();
   const insets = useSafeAreaInsets();
   useSyncScheduler(token);
   return (
+    <View style={styles.tabShell}>
     <Tab.Navigator
       initialRouteName="Gallery"
       screenOptions={{
@@ -1312,6 +1375,8 @@ function MainTabs({
         </Tab.Screen>
       ) : null}
     </Tab.Navigator>
+    <MiniPlayerBar />
+    </View>
   );
 }
 
@@ -1322,6 +1387,21 @@ type LocalPhoto = {
   fileName: string;
   mimeType: string;
 };
+
+type GalleryFilter = "all" | "photos" | "videos" | "favorites" | "backedup" | "pending";
+
+const GALLERY_FILTERS: {
+  key: GalleryFilter;
+  label: string;
+  icon?: React.ComponentProps<typeof Ionicons>["name"];
+}[] = [
+  { key: "all", label: "All" },
+  { key: "photos", label: "Photos", icon: "image" },
+  { key: "videos", label: "Videos", icon: "videocam" },
+  { key: "favorites", label: "Favorites", icon: "star" },
+  { key: "backedup", label: "Backed up", icon: "cloud-done" },
+  { key: "pending", label: "Pending", icon: "cloud-upload" }
+];
 
 // readableLocalUri resolves a media-library asset to a URI the app can actually
 // open and display. getAssetsAsync returns ph:// (iOS) or file:// MediaStore
@@ -1446,7 +1526,14 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
   const [viewingIndex, setViewingIndex] = useState<number | null>(null);
   const [viewingAlbumId, setViewingAlbumId] = useState<number | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [filter, setFilter] = useState<GalleryFilter>("all");
+  const [selecting, setSelecting] = useState(false);
+  const [selectedServer, setSelectedServer] = useState<Set<number>>(new Set());
+  const [selectedLocal, setSelectedLocal] = useState<Set<string>>(new Set());
+  const [fabSheetOpen, setFabSheetOpen] = useState(false);
+  const [syncingNow, setSyncingNow] = useState(false);
+  const [protection, setProtection] = useState<ProtectionSummary | null>(null);
+  const [protectionLoading, setProtectionLoading] = useState(true);
 
   // Collections (albums) state: the album list, the open album detail, the
   // create/rename modal, and the add-photos picker.
@@ -1476,12 +1563,14 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
   }, [lastUpload]);
 
   async function refresh() {
-    const [filesResponse, albumsResponse] = await Promise.all([
+    const [filesResponse, albumsResponse, protectionResult] = await Promise.all([
       listFiles(token),
-      listAlbums(token)
+      listAlbums(token),
+      getProtection(token)
     ]);
     setServerFiles(filesResponse.files ?? []);
     setAlbums(albumsResponse.albums ?? []);
+    setProtection(protectionResult.protection);
   }
 
   async function loadLocalPhotos() {
@@ -1493,8 +1582,57 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
       .catch((error) =>
         Alert.alert("Could not load gallery", error instanceof Error ? error.message : "Try again.")
       )
-      .finally(() => setLoading(false));
+      .finally(() => {
+        setLoading(false);
+        setProtectionLoading(false);
+      });
   }, [token]);
+
+  // uploadAssets uploads a batch of picked/captured media, reporting progress
+  // and a verified-bytes confirmation when every file has landed on the server.
+  async function uploadAssets(assets: ImagePicker.ImagePickerAsset[]) {
+    if (assets.length === 0) {
+      return;
+    }
+    setUploadProgress({ done: 0, total: assets.length, currentBytes: 0 });
+    let failed = 0;
+    let lastVerified: { name: string; size: number } | null = null;
+    for (const photo of assets) {
+      setUploadProgress((prev) =>
+        prev ? { ...prev, currentBytes: photo.fileSize ?? 0 } : prev
+      );
+      try {
+        const created = await uploadFile(
+          token,
+          {
+            uri: photo.uri,
+            name: photo.fileName ?? `photo-${Date.now()}-${photo.uri.slice(-8)}.jpg`,
+            mimeType: photo.mimeType ?? "image/jpeg",
+            file: photo.file
+          },
+          photo.fileSize
+        );
+        // The server reports the exact byte count it stored, so the
+        // confirmation proves the photo data really transferred.
+        lastVerified = { name: created.file.name, size: created.file.size };
+        await recordUpload(photo.uri);
+      } catch {
+        failed += 1;
+      }
+      setUploadProgress((prev) => (prev ? { ...prev, done: prev.done + 1 } : prev));
+    }
+    setUploadProgress(null);
+    if (lastVerified) {
+      setLastUpload(lastVerified);
+    }
+    await refresh();
+    if (failed > 0) {
+      Alert.alert(
+        "Some uploads failed",
+        `${failed} of ${assets.length} selected photos could not be uploaded.`
+      );
+    }
+  }
 
   async function addPhotos() {
     setPicking(true);
@@ -1513,44 +1651,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
         quality: 1
       });
       if (!result.canceled && result.assets.length > 0) {
-        setUploadProgress({ done: 0, total: result.assets.length, currentBytes: 0 });
-        let failed = 0;
-        let lastVerified: { name: string; size: number } | null = null;
-        for (const photo of result.assets) {
-          setUploadProgress((prev) =>
-            prev ? { ...prev, currentBytes: photo.fileSize ?? 0 } : prev
-          );
-          try {
-            const created = await uploadFile(
-              token,
-              {
-                uri: photo.uri,
-                name: photo.fileName ?? `photo-${Date.now()}-${photo.uri.slice(-8)}.jpg`,
-                mimeType: photo.mimeType ?? "image/jpeg",
-                file: photo.file
-              },
-              photo.fileSize
-            );
-            // The server reports the exact byte count it stored, so the
-            // confirmation proves the photo data really transferred.
-            lastVerified = { name: created.file.name, size: created.file.size };
-            await recordUpload(photo.uri);
-          } catch {
-            failed += 1;
-          }
-          setUploadProgress((prev) => (prev ? { ...prev, done: prev.done + 1 } : prev));
-        }
-        setUploadProgress(null);
-        if (lastVerified) {
-          setLastUpload(lastVerified);
-        }
-        await refresh();
-        if (failed > 0) {
-          Alert.alert(
-            "Some uploads failed",
-            `${failed} of ${result.assets.length} selected photos could not be uploaded.`
-          );
-        }
+        await uploadAssets(result.assets);
       }
     } catch (error) {
       Alert.alert(
@@ -1559,6 +1660,36 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
       );
     } finally {
       setPicking(false);
+    }
+  }
+
+  async function takePhoto() {
+    const permission = await ImagePicker.requestCameraPermissionsAsync();
+    if (!permission.granted) {
+      Alert.alert("Camera access denied", "Allow camera access to take photos for backup.");
+      return;
+    }
+    const result = await ImagePicker.launchCameraAsync({
+      mediaTypes: ["images"],
+      quality: 1
+    });
+    if (!result.canceled && result.assets.length > 0) {
+      await uploadAssets(result.assets);
+    }
+  }
+
+  async function recordVideo() {
+    const permission = await ImagePicker.requestCameraPermissionsAsync();
+    if (!permission.granted) {
+      Alert.alert("Camera access denied", "Allow camera access to record videos for backup.");
+      return;
+    }
+    const result = await ImagePicker.launchCameraAsync({
+      mediaTypes: ["videos"],
+      quality: 1
+    });
+    if (!result.canceled && result.assets.length > 0) {
+      await uploadAssets(result.assets);
     }
   }
 
@@ -1624,6 +1755,157 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
         "Could not update favorite",
         error instanceof Error ? error.message : "Try again."
       );
+    }
+  }
+
+  // --- Selection mode ------------------------------------------------
+
+  function toggleServerSelected(id: number) {
+    setSelectedServer((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }
+
+  function toggleLocalSelected(uri: string) {
+    setSelectedLocal((prev) => {
+      const next = new Set(prev);
+      if (next.has(uri)) {
+        next.delete(uri);
+      } else {
+        next.add(uri);
+      }
+      return next;
+    });
+  }
+
+  function exitSelection() {
+    setSelecting(false);
+    setSelectedServer(new Set());
+    setSelectedLocal(new Set());
+  }
+
+  function selectAllVisible() {
+    const serverIds = visibleServerPhotos.map((file) => file.id);
+    const localUris = visibleLocalPhotos.map((photo) => photo.uri);
+    const allSelected =
+      serverIds.length > 0 &&
+      serverIds.every((id) => selectedServer.has(id)) &&
+      (localUris.length === 0 || localUris.every((uri) => selectedLocal.has(uri)));
+    if (allSelected) {
+      setSelectedServer(new Set());
+      setSelectedLocal(new Set());
+    } else {
+      setSelectedServer(new Set(serverIds));
+      setSelectedLocal(new Set(localUris));
+    }
+  }
+
+  async function favoriteSelected() {
+    try {
+      for (const id of selectedServer) {
+        await setFavorite(token, id, true);
+      }
+      await refresh();
+      exitSelection();
+    } catch (error) {
+      Alert.alert(
+        "Could not update favorites",
+        error instanceof Error ? error.message : "Try again."
+      );
+    }
+  }
+
+  function deleteSelected() {
+    const count = selectionCount;
+    if (count === 0) {
+      return;
+    }
+    Alert.alert(
+      "Delete photos",
+      `Remove ${count} ${count === 1 ? "photo" : "photos"}? Server copies will be deleted.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Delete",
+          style: "destructive",
+          onPress: async () => {
+            try {
+              for (const id of selectedServer) {
+                await deleteFile(token, id);
+              }
+              if (selectedLocal.size > 0 && Platform.OS !== "web") {
+                const assetIds = [...selectedLocal]
+                  .map((uri) => localPhotos.find((photo) => photo.uri === uri)?.assetId)
+                  .filter((id): id is string => Boolean(id));
+                if (assetIds.length > 0) {
+                  await MediaLibrary.deleteAssetsAsync(assetIds);
+                }
+              }
+              await Promise.all([refresh(), loadLocalPhotos()]);
+              exitSelection();
+            } catch (error) {
+              Alert.alert(
+                "Could not delete photos",
+                error instanceof Error ? error.message : "Try again."
+              );
+            }
+          }
+        }
+      ]
+    );
+  }
+
+  function addSelectedToAlbum() {
+    if (selectedServer.size === 0) {
+      return;
+    }
+    if (albums.length === 0) {
+      Alert.alert("No albums", "Create an album first, then add photos to it.");
+      return;
+    }
+    Alert.alert(
+      "Add to album",
+      `Add ${selectedServer.size} ${selectedServer.size === 1 ? "photo" : "photos"} to:`,
+      [
+        ...albums.map((album) => ({
+          text: album.name,
+          onPress: async () => {
+            try {
+              for (const id of selectedServer) {
+                await addAlbumPhoto(token, album.id, id);
+              }
+              await refresh();
+              exitSelection();
+            } catch (error) {
+              Alert.alert(
+                "Could not add to album",
+                error instanceof Error ? error.message : "Try again."
+              );
+            }
+          }
+        })),
+        { text: "Cancel", style: "cancel" }
+      ]
+    );
+  }
+
+  // backupPendingNow uploads every local photo that is not yet backed up, so
+  // the gallery banner's "Backup now" clears the pending queue in one tap.
+  async function backupPendingNow() {
+    setSyncingNow(true);
+    try {
+      await runSyncWindow(token, 60_000);
+      await Promise.all([refresh(), loadLocalPhotos()]);
+    } catch (error) {
+      Alert.alert("Backup failed", error instanceof Error ? error.message : "Try again.");
+    } finally {
+      setSyncingNow(false);
     }
   }
 
@@ -1821,14 +2103,51 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
   const serverPhotos = serverMedia;
   const localPending = localPhotos.filter((photo) => !uploadedLocalUris.has(photo.uri));
   const query = searchQuery.trim().toLowerCase();
+  const matchesType = (file: BackedUpFile) => {
+    if (filter === "photos" && !isImage(file)) {
+      return false;
+    }
+    if (filter === "videos" && !isVideo(file)) {
+      return false;
+    }
+    if (filter === "favorites" && !file.favorite) {
+      return false;
+    }
+    // Server files are all backed up, so the Pending filter never matches them.
+    if (filter === "pending") {
+      return false;
+    }
+    return true;
+  };
   const matchesPhoto = (file: BackedUpFile) =>
     (query === "" || `${file.name} ${file.title ?? ""}`.toLowerCase().includes(query)) &&
-    (!favoritesOnly || file.favorite);
+    matchesType(file);
   const visibleServerPhotos = serverPhotos.filter(matchesPhoto);
-  const visibleLocalPhotos = localPending.filter(
-    (photo) => query === "" || photo.fileName.toLowerCase().includes(query)
-  );
+  const showLocal =
+    filter === "all" || filter === "photos" || filter === "videos" || filter === "pending";
+  const visibleLocalPhotos = showLocal
+    ? localPending.filter((photo) => query === "" || photo.fileName.toLowerCase().includes(query))
+    : [];
   const totalPhotos = visibleServerPhotos.length + visibleLocalPhotos.length;
+  const selectionCount = selectedServer.size + selectedLocal.size;
+
+  // Timeline: server photos grouped into Today / Yesterday / Earlier so the
+  // gallery reads like a photo app rather than a file list.
+  const todayKey = new Date().toDateString();
+  const yesterdayKey = new Date(Date.now() - 86_400_000).toDateString();
+  const timeline: { title: string; files: BackedUpFile[] }[] = [
+    { title: "Today", files: [] },
+    { title: "Yesterday", files: [] },
+    { title: "Earlier", files: [] }
+  ];
+  const timelineIndex: Record<string, number> = { [todayKey]: 0, [yesterdayKey]: 1 };
+  for (const file of visibleServerPhotos) {
+    const key = new Date(file.createdAt).toDateString();
+    timeline[timelineIndex[key] ?? 2].files.push(file);
+  }
+
+  const bannerPending = localPending.length > 0;
+  const bannerOk = !bannerPending && protection !== null && protection.status === "protected";
 
   // The viewer navigates through whatever list launched it: the filtered
   // Photos grid, or the photos of the open album.
@@ -1849,25 +2168,106 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
   return (
     <View style={styles.galleryRoot}>
       <View style={styles.galleryHeader}>
-        <View>
-          <Text style={styles.adminTitle}>Gallery</Text>
-          <Text style={styles.gallerySubtitle}>Signed in as {user.username}</Text>
-        </View>
-        <View style={styles.galleryTabs}>
-          {["Photos", "Collections"].map((label, index) => (
+        {selecting ? (
+          <>
             <Pressable
-              key={label}
-              onPress={() => goToCard(index)}
-              style={[styles.galleryTab, cardIndex === index && styles.galleryTabActive]}
+              accessibilityLabel="Exit selection"
+              accessibilityRole="button"
+              onPress={exitSelection}
+              style={({ pressed }) => [styles.backButton, pressed && styles.pressed]}
             >
-              <Text
-                style={[styles.galleryTabText, cardIndex === index && styles.galleryTabTextActive]}
-              >
-                {label}
-              </Text>
+              <Ionicons name="close" color={theme.colors.primary} size={20} />
             </Pressable>
-          ))}
-        </View>
+            <Text style={styles.selectionTitle}>{selectionCount} selected</Text>
+            <View style={styles.headerActions}>
+              <Pressable
+                accessibilityLabel="Select all"
+                accessibilityRole="button"
+                onPress={selectAllVisible}
+                style={({ pressed }) => [styles.selectionIcon, pressed && styles.pressed]}
+              >
+                <Ionicons
+                  name="checkmark-done-circle-outline"
+                  color={theme.colors.primary}
+                  size={20}
+                />
+              </Pressable>
+              <Pressable
+                accessibilityLabel="Favorite selected"
+                accessibilityRole="button"
+                disabled={selectedServer.size === 0}
+                onPress={favoriteSelected}
+                style={({ pressed }) => [styles.selectionIcon, pressed && styles.pressed]}
+              >
+                <Ionicons
+                  name="star"
+                  color={
+                    selectedServer.size === 0 ? theme.colors.textFaint : theme.colors.warning
+                  }
+                  size={20}
+                />
+              </Pressable>
+              <Pressable
+                accessibilityLabel="Add selected to album"
+                accessibilityRole="button"
+                disabled={selectedServer.size === 0 || albums.length === 0}
+                onPress={addSelectedToAlbum}
+                style={({ pressed }) => [styles.selectionIcon, pressed && styles.pressed]}
+              >
+                <Ionicons
+                  name="albums"
+                  color={
+                    selectedServer.size === 0 || albums.length === 0
+                      ? theme.colors.textFaint
+                      : theme.colors.primary
+                  }
+                  size={20}
+                />
+              </Pressable>
+              <Pressable
+                accessibilityLabel="Delete selected"
+                accessibilityRole="button"
+                disabled={selectionCount === 0}
+                onPress={deleteSelected}
+                style={({ pressed }) => [styles.selectionIcon, pressed && styles.pressed]}
+              >
+                <Ionicons
+                  name="trash"
+                  color={selectionCount === 0 ? theme.colors.textFaint : theme.colors.danger}
+                  size={20}
+                />
+              </Pressable>
+            </View>
+          </>
+        ) : (
+          <>
+            <View>
+              <Text style={styles.adminTitle}>Gallery</Text>
+              <Text style={styles.gallerySubtitle}>
+                {serverMedia.length} {serverMedia.length === 1 ? "photo" : "photos"} ·{" "}
+                {formatBytes(totalBytes)} used
+              </Text>
+            </View>
+            <View style={styles.galleryTabs}>
+              {["Photos", "Albums"].map((label, index) => (
+                <Pressable
+                  key={label}
+                  onPress={() => goToCard(index)}
+                  style={[styles.galleryTab, cardIndex === index && styles.galleryTabActive]}
+                >
+                  <Text
+                    style={[
+                      styles.galleryTabText,
+                      cardIndex === index && styles.galleryTabTextActive
+                    ]}
+                  >
+                    {label}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          </>
+        )}
       </View>
 
       <ScrollView
@@ -1900,42 +2300,62 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
               />
             }
           >
-            <View style={styles.photoCountBadge}>
-              <Text style={styles.photoCountText}>
-                {uploadingUri !== null
-                  ? "Uploading…"
-                  : uploadProgress
-                    ? `Uploading ${uploadProgress.done + 1}/${uploadProgress.total} · ${formatBytes(
-                        uploadProgress.currentBytes
-                      )}…`
-                    : lastUpload
-                      ? `✓ ${lastUpload.name} · ${formatBytes(lastUpload.size)} stored`
-                      : `${totalPhotos} ${totalPhotos === 1 ? "photo" : "photos"}`}
-              </Text>
-            </View>
+            {(uploadingUri !== null || uploadProgress !== null || lastUpload !== null) ? (
+              <View style={styles.uploadStrip}>
+                <Text style={styles.uploadStripText}>
+                  {uploadingUri !== null
+                    ? "Uploading…"
+                    : uploadProgress
+                      ? `Uploading ${uploadProgress.done + 1}/${uploadProgress.total} · ${formatBytes(
+                          uploadProgress.currentBytes
+                        )}…`
+                      : `✓ ${lastUpload?.name} · ${formatBytes(lastUpload?.size ?? 0)} stored`}
+                </Text>
+              </View>
+            ) : null}
 
-            <View style={styles.statusPanel}>
-          <View style={styles.storageHeader}>
-            <Text style={styles.panelTitle}>Storage used</Text>
-            <Text style={styles.storagePercent}>
-              {quotaBytes > 0 ? `${percentUsed}%` : ""}
-            </Text>
-          </View>
-          <View style={styles.storageBarTrack}>
-            <View
-              style={[
-                styles.storageBarFill,
-                { width: `${Math.max(usedFraction * 100, totalBytes > 0 ? 2 : 0)}%` },
-                nearFull && styles.storageBarFillFull
-              ]}
-            />
-          </View>
-          <Text style={styles.storageCaption}>
-            {quotaBytes > 0
-              ? `${formatBytes(totalBytes)} of ${formatBytes(quotaBytes)} used`
-              : `${formatBytes(totalBytes)} used · unlimited quota`}
-          </Text>
-        </View>
+            {!protectionLoading && protection ? (
+              <View
+                style={[
+                  styles.backupBanner,
+                  bannerOk ? styles.backupBannerOk : styles.backupBannerWarn
+                ]}
+              >
+                <Ionicons
+                  color={bannerOk ? theme.colors.success : theme.colors.warning}
+                  name={
+                    bannerOk
+                      ? "checkmark-circle"
+                      : bannerPending
+                        ? "cloud-upload"
+                        : "alert-circle"
+                  }
+                  size={16}
+                />
+                <Text style={styles.backupBannerText}>
+                  {bannerOk
+                    ? "Everything backed up"
+                    : bannerPending
+                      ? `${localPending.length} ${localPending.length === 1 ? "photo" : "photos"} waiting for backup`
+                      : `${protection.unprotectedFiles} ${protection.unprotectedFiles === 1 ? "file" : "files"} need attention`}
+                </Text>
+                {bannerPending ? (
+                  <Pressable
+                    disabled={syncingNow}
+                    onPress={backupPendingNow}
+                    style={({ pressed }) => [
+                      styles.backupBannerButton,
+                      pressed && styles.pressed,
+                      syncingNow && styles.disabled
+                    ]}
+                  >
+                    <Text style={styles.backupBannerButtonText}>
+                      {syncingNow ? "Syncing…" : "Backup now"}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : null}
 
         <View style={styles.searchRow}>
           <View style={styles.searchBox}>
@@ -1944,7 +2364,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
               autoCapitalize="none"
               autoCorrect={false}
               onChangeText={setSearchQuery}
-              placeholder="Search photos…"
+              placeholder="Search photos & videos"
               placeholderTextColor={theme.colors.textFaint}
               style={styles.searchInput}
               value={searchQuery}
@@ -1955,29 +2375,36 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
               </Pressable>
             ) : null}
           </View>
-          <View style={styles.filterChips}>
-            <Pressable
-              onPress={() => setFavoritesOnly(false)}
-              style={[styles.filterChip, !favoritesOnly && styles.filterChipActive]}
-            >
-              <Text style={[styles.filterChipText, !favoritesOnly && styles.filterChipTextActive]}>
-                All
-              </Text>
-            </Pressable>
-            <Pressable
-              onPress={() => setFavoritesOnly(true)}
-              style={[styles.filterChip, favoritesOnly && styles.filterChipActive]}
-            >
-              <Ionicons
-                color={favoritesOnly ? theme.colors.primary : theme.colors.textMuted}
-                name="star"
-                size={12}
-              />
-              <Text style={[styles.filterChipText, favoritesOnly && styles.filterChipTextActive]}>
-                Favorites
-              </Text>
-            </Pressable>
-          </View>
+          <ScrollView
+            contentContainerStyle={styles.filterChips}
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={styles.filterScroll}
+          >
+            {GALLERY_FILTERS.map((item) => (
+              <Pressable
+                key={item.key}
+                onPress={() => setFilter(item.key)}
+                style={[styles.filterChip, filter === item.key && styles.filterChipActive]}
+              >
+                {item.icon ? (
+                  <Ionicons
+                    color={filter === item.key ? theme.colors.primary : theme.colors.textMuted}
+                    name={item.icon}
+                    size={12}
+                  />
+                ) : null}
+                <Text
+                  style={[
+                    styles.filterChipText,
+                    filter === item.key && styles.filterChipTextActive
+                  ]}
+                >
+                  {item.label}
+                </Text>
+              </Pressable>
+            ))}
+          </ScrollView>
         </View>
 
         {loading ? (
@@ -1987,83 +2414,153 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
         ) : totalPhotos === 0 ? (
           <View style={styles.statusPanel}>
             <Text style={styles.panelTitle}>
-              {searchQuery !== "" || favoritesOnly ? "No matches" : "No photos yet"}
+              {searchQuery !== "" || filter !== "all" ? "No matches" : "No photos yet"}
             </Text>
             <Text style={styles.panelBody}>
-              {searchQuery !== "" || favoritesOnly
-                ? "No backed-up photos match this search or filter."
-                : "Photos from this device and backed-up photos will appear here. Tap the + button to add photos."}
+              {searchQuery !== "" || filter !== "all"
+                ? "No photos match this search or filter."
+                : "Photos from this device and backed-up photos will appear here. Tap + to add photos."}
             </Text>
           </View>
         ) : (
           <>
-            <View style={styles.photoGrid}>
-              {visibleServerPhotos.map((file) => (
-                <Pressable
-                  key={`server-${file.id}`}
-                  onPress={() => openServerPhoto(file)}
-                  style={({ pressed }) => [styles.photoCell, pressed && styles.pressed]}
-                >
-                  {isVideo(file) ? (
-                    <View style={styles.videoTile}>
-                      <Ionicons name="videocam" color={theme.colors.textFaint} size={28} />
-                      <View style={styles.videoPlayBadge}>
-                        <Ionicons name="play" color={theme.colors.onImage} size={14} />
-                      </View>
-                    </View>
-                  ) : (
-                    <PhotoThumb source={serverThumbSource(file)} />
-                  )}
-                  <Pressable
-                    onPress={() => toggleFavorite(file)}
-                    style={({ pressed }) => [styles.favBadge, pressed && styles.pressed]}
-                  >
-                    <Ionicons
-                      color={file.favorite ? theme.colors.warning : theme.colors.onImage}
-                      name={file.favorite ? "star" : "star-outline"}
-                      size={14}
-                    />
-                  </Pressable>
-                  <View style={styles.tileBadge}>
-                    <Ionicons name="cloud-done" color={theme.colors.onImage} size={12} />
+            {timeline.map((section) =>
+              section.files.length === 0 ? null : (
+                <View key={section.title}>
+                  <View style={styles.timelineHeader}>
+                    <Text style={styles.timelineTitle}>{section.title.toUpperCase()}</Text>
+                    <Text style={styles.timelineCount}>
+                      {section.files.length} {section.files.length === 1 ? "photo" : "photos"}
+                    </Text>
                   </View>
-                  <Pressable
-                    disabled={deletingId === file.id}
-                    onPress={() => confirmDelete(file)}
-                    style={({ pressed }) => [styles.trashBadge, pressed && styles.pressed]}
-                  >
-                    <Ionicons
-                      name={deletingId === file.id ? "hourglass" : "trash"}
-                      color={theme.colors.onImage}
-                      size={14}
-                    />
-                  </Pressable>
-                </Pressable>
-              ))}
-              {visibleLocalPhotos.map((photo) => (
-                <Pressable
-                  key={`local-${photo.assetId}`}
-                  onPress={() => openLocalPhoto(photo)}
-                  style={({ pressed }) => [styles.photoCell, pressed && styles.pressed]}
-                >
-                  <PhotoThumb source={{ uri: photo.displayUri ?? photo.uri }} />
-                  <Pressable
-                    disabled={uploadingUri === photo.uri}
-                    onPress={() => uploadLocalPhoto(photo)}
-                    style={({ pressed }) => [styles.tileBadge, pressed && styles.pressed]}
-                  >
-                    {uploadingUri === photo.uri ? (
-                      <ActivityIndicator color={theme.colors.onImage} size="small" />
-                    ) : (
-                      <Ionicons name="cloud-upload" color={theme.colors.onImage} size={12} />
-                    )}
-                  </Pressable>
-                </Pressable>
-              ))}
-            </View>
-            <Text style={styles.galleryMeta}>
-              {visibleServerPhotos.length} backed up · {visibleLocalPhotos.length} on this phone
-            </Text>
+                  <View style={styles.photoGrid}>
+                    {section.files.map((file, index) => (
+                      <Pressable
+                        key={`server-${file.id}`}
+                        onLongPress={() => {
+                          if (!selecting) {
+                            setSelecting(true);
+                            setSelectedServer(new Set([file.id]));
+                          } else {
+                            toggleServerSelected(file.id);
+                          }
+                        }}
+                        onPress={() =>
+                          selecting ? toggleServerSelected(file.id) : openServerPhoto(file)
+                        }
+                        style={({ pressed }) => [styles.photoCell, pressed && styles.pressed]}
+                      >
+                        {isVideo(file) ? (
+                          <View
+                            style={[
+                              styles.videoTile,
+                              { aspectRatio: index % 2 === 0 ? 0.92 : 1.1 }
+                            ]}
+                          >
+                            <Ionicons name="videocam" color={theme.colors.textFaint} size={28} />
+                            <View style={styles.videoPlayBadge}>
+                              <Ionicons name="play" color={theme.colors.onImage} size={14} />
+                            </View>
+                          </View>
+                        ) : (
+                          <PhotoThumb
+                            aspectRatio={index % 2 === 0 ? 0.92 : 1.1}
+                            source={serverThumbSource(file)}
+                          />
+                        )}
+                        <View style={styles.photoStatusBadge}>
+                          <Ionicons name="cloud-done" color={theme.colors.onImage} size={11} />
+                        </View>
+                        {!selecting && file.favorite ? (
+                          <View style={styles.photoFavBadge}>
+                            <Ionicons name="star" color={theme.colors.warning} size={11} />
+                          </View>
+                        ) : null}
+                        {selecting ? (
+                          <View
+                            style={[
+                              styles.photoCheck,
+                              selectedServer.has(file.id) && styles.photoCheckOn
+                            ]}
+                          >
+                            {selectedServer.has(file.id) ? (
+                              <Ionicons name="checkmark" color={theme.colors.onAccent} size={12} />
+                            ) : null}
+                          </View>
+                        ) : null}
+                        {deletingId === file.id ? (
+                          <View style={styles.photoBusy}>
+                            <ActivityIndicator color={theme.colors.onImage} size="small" />
+                          </View>
+                        ) : null}
+                      </Pressable>
+                    ))}
+                  </View>
+                </View>
+              )
+            )}
+            {visibleLocalPhotos.length > 0 ? (
+              <View>
+                <View style={styles.timelineHeader}>
+                  <Text style={styles.timelineTitle}>ON THIS DEVICE</Text>
+                  <Text style={styles.timelineCount}>
+                    {visibleLocalPhotos.length}{" "}
+                    {visibleLocalPhotos.length === 1 ? "photo" : "photos"} pending
+                  </Text>
+                </View>
+                <View style={styles.photoGrid}>
+                  {visibleLocalPhotos.map((photo, index) => (
+                    <Pressable
+                      key={`local-${photo.assetId}`}
+                      onLongPress={() => {
+                        if (!selecting) {
+                          setSelecting(true);
+                          setSelectedLocal(new Set([photo.uri]));
+                        } else {
+                          toggleLocalSelected(photo.uri);
+                        }
+                      }}
+                      onPress={() =>
+                        selecting ? toggleLocalSelected(photo.uri) : openLocalPhoto(photo)
+                      }
+                      style={({ pressed }) => [styles.photoCell, pressed && styles.pressed]}
+                    >
+                      <PhotoThumb
+                        aspectRatio={index % 2 === 0 ? 0.92 : 1.1}
+                        source={{ uri: photo.displayUri ?? photo.uri }}
+                      />
+                      <Pressable
+                        disabled={uploadingUri === photo.uri}
+                        onPress={() => uploadLocalPhoto(photo)}
+                        style={({ pressed }) => [
+                          styles.photoStatusBadge,
+                          styles.photoStatusBadgePending,
+                          pressed && styles.pressed
+                        ]}
+                      >
+                        {uploadingUri === photo.uri ? (
+                          <ActivityIndicator color={theme.colors.onImage} size="small" />
+                        ) : (
+                          <Ionicons name="cloud-upload" color={theme.colors.onImage} size={11} />
+                        )}
+                      </Pressable>
+                      {selecting ? (
+                        <View
+                          style={[
+                            styles.photoCheck,
+                            selectedLocal.has(photo.uri) && styles.photoCheckOn
+                          ]}
+                        >
+                          {selectedLocal.has(photo.uri) ? (
+                            <Ionicons name="checkmark" color={theme.colors.onAccent} size={12} />
+                          ) : null}
+                        </View>
+                      ) : null}
+                    </Pressable>
+                  ))}
+                </View>
+              </View>
+            ) : null}
           </>
         )}
           </ScrollView>
@@ -2165,7 +2662,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
             ) : (
               <>
                 <View style={styles.collectionsHeader}>
-                  <Text style={styles.panelTitle}>Collections</Text>
+                  <Text style={styles.panelTitle}>Albums</Text>
                   <Pressable
                     onPress={openCreateAlbum}
                     style={({ pressed }) => [styles.createAlbumButton, pressed && styles.pressed]}
@@ -2230,27 +2727,82 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
         </View>
       </ScrollView>
 
-      {/* The FAB does what the active card needs: add photos, create an
-          album, or add photos to the open album. */}
-      <Pressable
-        disabled={picking || uploadingUri !== null || uploadProgress !== null || albumBusy}
-        onPress={() => {
-          if (cardIndex === 1 && openAlbum) {
-            openAddPhotos();
-          } else if (cardIndex === 1) {
-            openCreateAlbum();
-          } else {
-            addPhotos();
-          }
-        }}
-        style={({ pressed }) => [
-          styles.fab,
-          (picking || uploadingUri !== null || uploadProgress !== null || albumBusy) && styles.disabled,
-          pressed && styles.pressed
-        ]}
+      {!selecting ? (
+        <Pressable
+          accessibilityLabel="Add to BitBites"
+          accessibilityRole="button"
+          disabled={picking || uploadingUri !== null || uploadProgress !== null || albumBusy}
+          onPress={() => setFabSheetOpen(true)}
+          style={({ pressed }) => [
+            styles.fab,
+            (picking || uploadingUri !== null || uploadProgress !== null || albumBusy) &&
+              styles.disabled,
+            pressed && styles.pressed
+          ]}
+        >
+          <Ionicons name="add" color={theme.colors.onAccent} size={30} />
+        </Pressable>
+      ) : null}
+
+      {/* Add sheet: one tap on the + opens the choices instead of doing a
+          single hidden action. */}
+      <Modal
+        animationType="fade"
+        onRequestClose={() => setFabSheetOpen(false)}
+        transparent
+        visible={fabSheetOpen}
       >
-        <Ionicons name="add" color={theme.colors.onAccent} size={30} />
-      </Pressable>
+        <View style={styles.sheetOverlay}>
+          <Pressable onPress={() => setFabSheetOpen(false)} style={StyleSheet.absoluteFill} />
+          <View style={styles.fabSheet}>
+            <View style={styles.sheetHandle} />
+            <Text style={styles.fabSheetTitle}>Add to BitBites</Text>
+            {[
+              {
+                label: "Take photo",
+                icon: "camera" as const,
+                onPress: takePhoto
+              },
+              {
+                label: "Record video",
+                icon: "videocam" as const,
+                onPress: recordVideo
+              },
+              {
+                label: "Select files",
+                icon: "images" as const,
+                onPress: () => {
+                  setFabSheetOpen(false);
+                  addPhotos();
+                }
+              },
+              {
+                label: "Create album",
+                icon: "albums" as const,
+                onPress: () => {
+                  setFabSheetOpen(false);
+                  openCreateAlbum();
+                  goToCard(1);
+                }
+              }
+            ].map((action) => (
+              <Pressable
+                key={action.label}
+                onPress={() => {
+                  setFabSheetOpen(false);
+                  action.onPress();
+                }}
+                style={({ pressed }) => [styles.fabSheetAction, pressed && styles.pressed]}
+              >
+                <View style={styles.fabSheetIcon}>
+                  <Ionicons color={theme.colors.primary} name={action.icon} size={18} />
+                </View>
+                <Text style={styles.fabSheetActionText}>{action.label}</Text>
+              </Pressable>
+            ))}
+          </View>
+        </View>
+      </Modal>
 
       {viewingIndex !== null && viewingPhoto ? (
         <PhotoViewer
@@ -2408,12 +2960,12 @@ type ViewerPhoto =
 
 const MAX_ZOOM = 4;
 
-function PhotoThumb({ source }: { source: ImageSourcePropType }) {
+function PhotoThumb({ source, aspectRatio }: { source: ImageSourcePropType; aspectRatio?: number }) {
   const { styles, theme } = useThemeStyles(createStyles);
   const [status, setStatus] = useState<"loading" | "loaded" | "error">("loading");
 
   return (
-    <View style={styles.photoThumb}>
+    <View style={[styles.photoThumb, aspectRatio !== undefined && { aspectRatio }]}>
       <Image
         onError={() => setStatus("error")}
         onLoad={() => setStatus("loaded")}
@@ -4183,16 +4735,48 @@ const createStyles = (theme: Theme) => {
   logoBadge: {
     alignItems: "center",
     backgroundColor: theme.colors.primary,
-    borderRadius: 36,
+    borderRadius: 24,
     elevation: 4,
     height: 72,
     justifyContent: "center",
     marginBottom: 18,
+    overflow: "hidden",
     shadowColor: theme.colors.primary,
     shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.3,
     shadowRadius: 8,
-    width: 72
+    width: 72,
+    zIndex: 2
+  },
+  logoBadgeAccent: {
+    backgroundColor: theme.colors.secondary,
+    borderRadius: 18,
+    bottom: -12,
+    height: 36,
+    opacity: 0.55,
+    position: "absolute",
+    right: -12,
+    width: 36
+  },
+  authDecorRing: {
+    alignSelf: "center",
+    borderColor: theme.colors.primaryGlow,
+    borderRadius: 100,
+    borderWidth: 1,
+    height: 200,
+    position: "absolute",
+    top: 8,
+    width: 200
+  },
+  authDecorRingSmall: {
+    alignSelf: "center",
+    borderColor: theme.colors.primaryGlow,
+    borderRadius: 70,
+    borderWidth: 1,
+    height: 140,
+    position: "absolute",
+    top: 38,
+    width: 140
   },
   logoText: {
     color: theme.colors.onAccent,
@@ -4310,7 +4894,7 @@ const createStyles = (theme: Theme) => {
   },
   galleryContent: {
     gap: 16,
-    paddingBottom: 96,
+    paddingBottom: 116,
     paddingHorizontal: 24,
     paddingTop: 16
   },
@@ -4323,6 +4907,56 @@ const createStyles = (theme: Theme) => {
     color: theme.colors.textSecondary,
     fontSize: 14,
     marginTop: 2
+  },
+  tabShell: {
+    flex: 1
+  },
+  miniPlayerWrap: {
+    left: 12,
+    position: "absolute",
+    right: 12,
+    zIndex: 20
+  },
+  miniPlayer: {
+    alignItems: "center",
+    backgroundColor: "#12221A",
+    borderRadius: 16,
+    elevation: 8,
+    flexDirection: "row",
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    shadowColor: "#000000",
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.25,
+    shadowRadius: 12
+  },
+  miniPlayerArt: {
+    alignItems: "center",
+    backgroundColor: "rgba(255, 255, 255, 0.12)",
+    borderRadius: 10,
+    height: 38,
+    justifyContent: "center",
+    width: 38
+  },
+  miniPlayerInfo: {
+    flex: 1
+  },
+  miniPlayerTitle: {
+    color: "#FFFFFF",
+    fontSize: 13,
+    fontWeight: "700"
+  },
+  miniPlayerSub: {
+    color: "#ADBBB4",
+    fontSize: 11,
+    marginTop: 2
+  },
+  miniPlayerButton: {
+    alignItems: "center",
+    height: 36,
+    justifyContent: "center",
+    width: 36
   },
   dashGreeting: {
     marginBottom: 14,
@@ -4432,7 +5066,7 @@ const createStyles = (theme: Theme) => {
   heroButton: {
     alignItems: "center",
     alignSelf: "flex-start",
-    backgroundColor: "#FFFFFF",
+    backgroundColor: theme.colors.card,
     borderRadius: theme.radius.md,
     elevation: 3,
     marginTop: 14,
@@ -4477,12 +5111,12 @@ const createStyles = (theme: Theme) => {
     right: 38
   },
   heroDeviceFill: {
-    backgroundColor: "#22D37E",
+    backgroundColor: theme.colors.secondary,
     height: "100%",
     width: "58%"
   },
   heroDeviceDot: {
-    backgroundColor: "#39EE92",
+    backgroundColor: theme.colors.secondary,
     borderRadius: 4,
     bottom: 14,
     height: 8,
@@ -4504,7 +5138,7 @@ const createStyles = (theme: Theme) => {
     width: 125
   },
   heroWaveBar: {
-    backgroundColor: "#B8F36B",
+    backgroundColor: theme.gradient.end,
     borderRadius: 8,
     width: 4
   },
@@ -4754,12 +5388,12 @@ const createStyles = (theme: Theme) => {
     gap: 8
   },
   photoCell: {
-    width: "31%"
+    width: "48%"
   },
   photoThumb: {
     aspectRatio: 1,
     backgroundColor: theme.colors.track,
-    borderRadius: 8,
+    borderRadius: 17,
     overflow: "hidden",
     width: "100%"
   },
@@ -4776,7 +5410,7 @@ const createStyles = (theme: Theme) => {
     alignItems: "center",
     aspectRatio: 1,
     backgroundColor: theme.colors.track,
-    borderRadius: 8,
+    borderRadius: 17,
     justifyContent: "center",
     width: "100%"
   },
@@ -4955,25 +5589,209 @@ const createStyles = (theme: Theme) => {
   },
   galleryTabs: {
     backgroundColor: theme.colors.track,
-    borderRadius: 10,
+    borderRadius: 12,
     flexDirection: "row",
-    padding: 3
+    padding: 2
   },
   galleryTab: {
-    borderRadius: 8,
+    borderRadius: 10,
     paddingHorizontal: 14,
-    paddingVertical: 7
+    paddingVertical: 5
   },
   galleryTabActive: {
     backgroundColor: theme.colors.card
   },
   galleryTabText: {
     color: theme.colors.textMuted,
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: "700"
   },
   galleryTabTextActive: {
     color: theme.colors.primary
+  },
+  selectionTitle: {
+    color: theme.colors.text,
+    flex: 1,
+    fontSize: 18,
+    fontWeight: "800",
+    marginLeft: 10
+  },
+  selectionIcon: {
+    alignItems: "center",
+    borderRadius: 10,
+    height: 38,
+    justifyContent: "center",
+    width: 38
+  },
+  uploadStrip: {
+    alignItems: "center",
+    backgroundColor: theme.colors.primarySoft,
+    borderRadius: 12,
+    flexDirection: "row",
+    paddingHorizontal: 12,
+    paddingVertical: 8
+  },
+  uploadStripText: {
+    color: theme.colors.primary,
+    flex: 1,
+    fontSize: 12,
+    fontWeight: "700"
+  },
+  backupBanner: {
+    alignItems: "center",
+    borderRadius: 12,
+    flexDirection: "row",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 9
+  },
+  backupBannerOk: {
+    backgroundColor: theme.colors.successSoft
+  },
+  backupBannerWarn: {
+    backgroundColor: theme.colors.warningSoft
+  },
+  backupBannerText: {
+    color: theme.colors.text,
+    flex: 1,
+    fontSize: 12,
+    fontWeight: "700"
+  },
+  backupBannerButton: {
+    backgroundColor: theme.colors.primary,
+    borderRadius: 9,
+    paddingHorizontal: 12,
+    paddingVertical: 6
+  },
+  backupBannerButtonText: {
+    color: theme.colors.onAccent,
+    fontSize: 11,
+    fontWeight: "800"
+  },
+  filterScroll: {
+    flexGrow: 0
+  },
+  timelineHeader: {
+    alignItems: "center",
+    flexDirection: "row",
+    justifyContent: "space-between",
+    marginBottom: 8,
+    marginTop: 6
+  },
+  timelineTitle: {
+    color: theme.colors.textSecondary,
+    fontSize: 12,
+    fontWeight: "900",
+    letterSpacing: 0.8
+  },
+  timelineCount: {
+    color: theme.colors.textMuted,
+    fontSize: 11,
+    fontWeight: "700"
+  },
+  photoStatusBadge: {
+    alignItems: "center",
+    backgroundColor: theme.colors.overlay,
+    borderRadius: 9,
+    bottom: 7,
+    height: 18,
+    justifyContent: "center",
+    position: "absolute",
+    right: 7,
+    width: 18
+  },
+  photoStatusBadgePending: {
+    left: 7,
+    right: undefined
+  },
+  photoFavBadge: {
+    alignItems: "center",
+    backgroundColor: theme.colors.overlay,
+    borderRadius: 9,
+    height: 18,
+    justifyContent: "center",
+    left: 7,
+    position: "absolute",
+    top: 7,
+    width: 18
+  },
+  photoCheck: {
+    alignItems: "center",
+    backgroundColor: theme.colors.overlayLight,
+    borderColor: theme.colors.textFaint,
+    borderRadius: 10,
+    borderWidth: 1,
+    height: 20,
+    justifyContent: "center",
+    left: 7,
+    position: "absolute",
+    top: 7,
+    width: 20
+  },
+  photoCheckOn: {
+    backgroundColor: theme.colors.primary,
+    borderColor: theme.colors.primary
+  },
+  photoBusy: {
+    alignItems: "center",
+    backgroundColor: theme.colors.overlay,
+    borderRadius: 17,
+    bottom: 0,
+    justifyContent: "center",
+    left: 0,
+    position: "absolute",
+    right: 0,
+    top: 0
+  },
+  sheetOverlay: {
+    backgroundColor: theme.colors.scrim,
+    flex: 1,
+    justifyContent: "flex-end"
+  },
+  fabSheet: {
+    backgroundColor: theme.colors.card,
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    paddingBottom: 28,
+    paddingHorizontal: 16,
+    paddingTop: 10
+  },
+  sheetHandle: {
+    alignSelf: "center",
+    backgroundColor: theme.colors.borderStrong,
+    borderRadius: 3,
+    height: 4,
+    marginBottom: 14,
+    width: 38
+  },
+  fabSheetTitle: {
+    color: theme.colors.text,
+    fontSize: 16,
+    fontWeight: "800",
+    marginBottom: 10
+  },
+  fabSheetAction: {
+    alignItems: "center",
+    borderColor: theme.colors.border,
+    borderRadius: 14,
+    borderWidth: 1,
+    flexDirection: "row",
+    gap: 12,
+    marginTop: 8,
+    padding: 12
+  },
+  fabSheetIcon: {
+    alignItems: "center",
+    backgroundColor: theme.colors.primarySoft,
+    borderRadius: 11,
+    height: 36,
+    justifyContent: "center",
+    width: 36
+  },
+  fabSheetActionText: {
+    color: theme.colors.text,
+    fontSize: 14,
+    fontWeight: "800"
   },
   collectionsHeader: {
     alignItems: "center",
@@ -5318,7 +6136,7 @@ const createStyles = (theme: Theme) => {
   },
   adminScrollContent: {
     gap: 16,
-    paddingBottom: 96,
+    paddingBottom: 116,
     paddingHorizontal: 24
   },
   userLoading: {
