@@ -975,3 +975,245 @@ func TestCreateRejectsOversizedFile(t *testing.T) {
 		t.Fatalf("oversized upload should leave no records, got %+v", files)
 	}
 }
+
+func TestCreateRecordsVerifiedCopies(t *testing.T) {
+	root := t.TempDir()
+	extra := t.TempDir()
+	store, err := NewStore(filepath.Join(t.TempDir(), "files.db"), root, extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	if _, err := store.Create(1, "a.bin", "application/octet-stream", 0, strings.NewReader("bytes")); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := store.db.Query("SELECT status FROM file_copies ORDER BY drive_id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var statuses []string
+	for rows.Next() {
+		var status string
+		if err := rows.Scan(&status); err != nil {
+			t.Fatal(err)
+		}
+		statuses = append(statuses, status)
+	}
+	if len(statuses) != 2 {
+		t.Fatalf("expected a copy on each drive, got %v", statuses)
+	}
+	for _, status := range statuses {
+		if status != CopyVerified {
+			t.Fatalf("expected all copies verified, got %v", statuses)
+		}
+	}
+
+	protection, err := store.Protection(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if protection.CopiesRequired != 2 || protection.TotalFiles != 1 || protection.ProtectedFiles != 1 {
+		t.Fatalf("unexpected protection: %+v", protection)
+	}
+	if protection.Status != ProtectionProtected {
+		t.Fatalf("expected protected, got %q", protection.Status)
+	}
+	if protection.CopiesVerified[2] != 1 {
+		t.Fatalf("expected 1 file with 2/2 copies, got %+v", protection.CopiesVerified)
+	}
+}
+
+func TestProtectionDegradedWhenCopyRemoved(t *testing.T) {
+	root := t.TempDir()
+	extra := t.TempDir()
+	store, err := NewStore(filepath.Join(t.TempDir(), "files.db"), root, extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	if _, err := store.Create(1, "a.bin", "application/octet-stream", 0, strings.NewReader("bytes")); err != nil {
+		t.Fatal(err)
+	}
+	// The secondary SD card is removed: a verified copy on a drive that is no
+	// longer reachable cannot protect the data, so protection must drop to
+	// attention immediately rather than waiting for a verification pass.
+	if err := os.RemoveAll(extra); err != nil {
+		t.Fatal(err)
+	}
+
+	protection, err := store.Protection(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if protection.DegradedFiles != 1 || protection.ProtectedFiles != 0 {
+		t.Fatalf("expected 1 degraded file, got %+v", protection)
+	}
+	if protection.Status != ProtectionAttention {
+		t.Fatalf("expected attention, got %q", protection.Status)
+	}
+}
+
+func TestVerifyDetectsCorruptCopy(t *testing.T) {
+	root := t.TempDir()
+	extra := t.TempDir()
+	store, err := NewStore(filepath.Join(t.TempDir(), "files.db"), root, extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	f, err := store.Create(1, "a.bin", "application/octet-stream", 0, strings.NewReader("bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.diskPath(1, 1, f.ID), []byte("corrupt-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, copies, canonicalVerified, err := store.VerifyCopies(1, f.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !canonicalVerified {
+		t.Fatal("canonical copy should still verify")
+	}
+	verified, corrupt := 0, 0
+	for _, copy := range copies {
+		switch copy.Status {
+		case CopyVerified:
+			verified++
+		case CopyCorrupt:
+			corrupt++
+		}
+	}
+	if verified != 1 || corrupt != 1 {
+		t.Fatalf("expected 1 verified + 1 corrupt, got %+v", copies)
+	}
+
+	protection, err := store.Protection(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if protection.Status != ProtectionAttention {
+		t.Fatalf("expected attention after corrupt copy, got %q", protection.Status)
+	}
+}
+
+func TestRequeueVerificationProcessesQueue(t *testing.T) {
+	root := t.TempDir()
+	extra := t.TempDir()
+	store, err := NewStore(filepath.Join(t.TempDir(), "files.db"), root, extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	f, err := store.Create(1, "a.bin", "application/octet-stream", 0, strings.NewReader("bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RequeueVerification(); err != nil {
+		t.Fatal(err)
+	}
+
+	userID, fileID, err := store.claimNextVerification()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fileID != f.ID || userID != 1 {
+		t.Fatalf("expected to claim file %d for user 1, got %d/%d", f.ID, userID, fileID)
+	}
+
+	// The secondary drive disappears while the queue is processed.
+	if err := os.RemoveAll(extra); err != nil {
+		t.Fatal(err)
+	}
+	file, err := store.Get(userID, fileID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.verifyFileCopies(userID, file); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.dropVerification(fileID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Nothing left to verify.
+	if _, again, err := store.claimNextVerification(); err != nil || again != 0 {
+		t.Fatalf("expected empty queue, got %d err=%v", again, err)
+	}
+
+	protection, err := store.Protection(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if protection.Status != ProtectionAttention {
+		t.Fatalf("expected attention after re-verification found a missing copy, got %q", protection.Status)
+	}
+}
+
+func TestIndependentModeRequiresSingleCopy(t *testing.T) {
+	root := t.TempDir()
+	extra := t.TempDir()
+	store, err := NewStore(filepath.Join(t.TempDir(), "files.db"), root, extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	if err := store.SetDriveMode(DriveModeIndependent); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.Create(1, "a.bin", "application/octet-stream", 0, strings.NewReader("bytes")); err != nil {
+		t.Fatal(err)
+	}
+
+	protection, err := store.Protection(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if protection.CopiesRequired != 1 || protection.ProtectedFiles != 1 {
+		t.Fatalf("expected single-copy policy to be satisfied, got %+v", protection)
+	}
+	if protection.Status != ProtectionProtected {
+		t.Fatalf("expected protected, got %q", protection.Status)
+	}
+}
+
+func TestBackfillCopiesMarksUnverifiedPending(t *testing.T) {
+	store := newTestStore(t)
+	f, err := store.Create(1, "a.bin", "application/octet-stream", 0, strings.NewReader("bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a legacy database: drop copy tracking, then backfill.
+	if _, err := store.db.Exec("DELETE FROM file_copies"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.backfillCopies(); err != nil {
+		t.Fatal(err)
+	}
+
+	var status string
+	if err := store.db.QueryRow("SELECT status FROM file_copies WHERE file_id = ?", f.ID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != CopyPending {
+		t.Fatalf("expected pending copy for legacy file, got %q", status)
+	}
+
+	// A pending copy is not a verified copy: protection must not claim the
+	// file is protected until the verification worker checks it.
+	protection, err := store.Protection(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if protection.UnprotectedFiles != 1 || protection.Status != ProtectionActionNeeded {
+		t.Fatalf("expected action required for unverified legacy file, got %+v", protection)
+	}
+}

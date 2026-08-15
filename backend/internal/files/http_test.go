@@ -930,3 +930,100 @@ func TestUploadRejectsMissingFileField(t *testing.T) {
 		t.Fatalf("expected 400, got %d: %s", rr.Code, rr.Body.String())
 	}
 }
+
+func TestProtectionEndpoint(t *testing.T) {
+	authStore, _, mux := newTestServer(t)
+	if _, err := authStore.Register("admin", "password123", nil); err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := authStore.Login("admin", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uploadFile(t, mux, token, "a.bin", "bytes")
+
+	rr := doRequest(mux, "GET", "/api/device/protection", token, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var resp struct {
+		Protection ProtectionSummary `json:"protection"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Protection.TotalFiles != 1 || resp.Protection.ProtectedFiles != 1 {
+		t.Fatalf("unexpected protection: %+v", resp.Protection)
+	}
+	if resp.Protection.Status != ProtectionProtected {
+		t.Fatalf("expected protected, got %q", resp.Protection.Status)
+	}
+}
+
+func TestVerifyEndpointRequiresAdmin(t *testing.T) {
+	authStore, _, mux := newTestServer(t)
+	if _, err := authStore.Register("admin", "password123", nil); err != nil {
+		t.Fatal(err)
+	}
+	adminToken, _, err := authStore.Login("admin", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authStore.Register("bob", "password123", &auth.User{ID: 1, Username: "admin", IsAdmin: true}); err != nil {
+		t.Fatal(err)
+	}
+	bobToken, _, err := authStore.Login("bob", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A standard user cannot trigger a device-wide integrity check.
+	if rr := doRequest(mux, "POST", "/api/device/verify", bobToken, ""); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for standard user, got %d: %s", rr.Code, rr.Body.String())
+	}
+	// The admin can, and the summary comes back immediately.
+	rr := doRequest(mux, "POST", "/api/device/verify", adminToken, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var resp struct {
+		Protection ProtectionSummary `json:"protection"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Protection.Status == "" {
+		t.Fatal("expected protection summary in response")
+	}
+}
+
+func TestHashEndpointReturnsCopyStatuses(t *testing.T) {
+	authStore, _, mux := newTestServer(t)
+	if _, err := authStore.Register("admin", "password123", nil); err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := authStore.Login("admin", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	created := uploadFile(t, mux, token, "a.bin", "bytes")
+
+	rr := doRequest(mux, "GET", fmt.Sprintf("/api/files/%d/hash", created.ID), token, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var resp struct {
+		File     File         `json:"file"`
+		Verified bool         `json:"verified"`
+		Copies   []CopyStatus `json:"copies"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Verified {
+		t.Fatal("expected the stored file to verify")
+	}
+	if len(resp.Copies) != 1 || resp.Copies[0].Status != CopyVerified {
+		t.Fatalf("expected one verified copy, got %+v", resp.Copies)
+	}
+}

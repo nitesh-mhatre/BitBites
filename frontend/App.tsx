@@ -50,6 +50,7 @@ import {
   deleteFolder,
   deleteUser,
   DrivesResult,
+  ProtectionSummary,
   fileContentUrl,
   fileThumbnailUrl,
   Folder,
@@ -57,6 +58,8 @@ import {
   getBackup,
   getBootstrapState,
   getDrives,
+  getProtection,
+  verifyAllCopies,
   getFileHash,
   listAlbums,
   listBackups,
@@ -324,6 +327,136 @@ function AuthScreen({
   );
 }
 
+// ProtectionCard is the Home protection hero: a single clear statement of
+// whether the user's data meets the configured copy policy, backed by the
+// N/M verified-copies breakdown the backend computes from real hash checks.
+function ProtectionCard({
+  protection,
+  isAdmin,
+  onVerify,
+  verifying
+}: {
+  protection: ProtectionSummary;
+  isAdmin: boolean;
+  onVerify: () => void;
+  verifying: boolean;
+}) {
+  const { styles, theme } = useThemeStyles(createStyles);
+
+  const status = protection.status;
+  const color =
+    status === "protected"
+      ? theme.colors.success
+      : status === "attention"
+        ? theme.colors.warning
+        : theme.colors.danger;
+  const icon =
+    status === "protected"
+      ? ("shield-checkmark" as const)
+      : status === "attention"
+        ? ("shield-half" as const)
+        : ("alert-circle" as const);
+  const label =
+    status === "protected"
+      ? "Protected"
+      : status === "attention"
+        ? "Attention"
+        : "Action required";
+  const summary =
+    status === "protected"
+      ? "Every backed-up file has the required verified copies on healthy storage."
+      : status === "attention"
+        ? `${protection.degradedFiles} ${protection.degradedFiles === 1 ? "file has" : "files have"} fewer verified copies than required.`
+        : `${protection.unprotectedFiles} ${protection.unprotectedFiles === 1 ? "file has" : "files have"} no verified copy.`;
+  const lastVerified = protection.lastVerification
+    ? new Date(protection.lastVerification).toLocaleString()
+    : "never";
+  const maxCount = Math.max(protection.totalFiles, 1);
+
+  return (
+    <View style={styles.statusPanel}>
+      <View style={styles.protectionHeader}>
+        <View style={styles.protectionTitleWrap}>
+          <Text style={styles.panelTitle}>Protection</Text>
+          <Text style={styles.protectionSubtitle}>
+            {protection.copiesRequired > 1
+              ? `${protection.copiesRequired} verified copies required · ${protection.mode}`
+              : `Single verified copy · ${protection.mode}`}
+          </Text>
+        </View>
+        <View style={[styles.protectionBadge, { backgroundColor: `${color}22` }]}>
+          <Ionicons color={color} name={icon} size={14} />
+          <Text style={[styles.protectionBadgeText, { color }]}>{label}</Text>
+        </View>
+      </View>
+
+      <Text style={[styles.protectionBig, { color }]}>
+        {protection.protectedFiles}/{protection.totalFiles} files protected
+      </Text>
+      <Text style={styles.panelBody}>{summary}</Text>
+
+      <View style={styles.protectionBars}>
+        {Array.from({ length: protection.copiesRequired + 1 }, (_, index) => index)
+          .reverse()
+          .map((copies) => {
+            const count = protection.copiesVerified[copies] ?? 0;
+            const isTop = copies === protection.copiesRequired;
+            if (count === 0 && !isTop) {
+              return null;
+            }
+            const barColor =
+              copies >= protection.copiesRequired
+                ? theme.colors.success
+                : copies > 0
+                  ? theme.colors.warning
+                  : theme.colors.danger;
+            return (
+              <View key={copies} style={styles.protectionBarRow}>
+                <Text style={[styles.protectionBarLabel, { color: barColor }]}>
+                  {copies}/{protection.copiesRequired}
+                </Text>
+                <View style={styles.protectionBarTrack}>
+                  <View
+                    style={[
+                      styles.protectionBarFill,
+                      {
+                        backgroundColor: barColor,
+                        width: `${(count / maxCount) * 100}%`
+                      }
+                    ]}
+                  />
+                </View>
+                <Text style={styles.protectionBarCount}>{count}</Text>
+              </View>
+            );
+          })}
+      </View>
+
+      <View style={styles.protectionFooter}>
+        <Text style={styles.hintText}>Last verified: {lastVerified}</Text>
+        {isAdmin ? (
+          <Pressable
+            accessibilityLabel="Verify all copies"
+            accessibilityRole="button"
+            disabled={verifying}
+            onPress={onVerify}
+            style={({ pressed }) => [
+              styles.secondaryButton,
+              styles.smallButton,
+              pressed && styles.pressed,
+              verifying && styles.disabled
+            ]}
+          >
+            <Text style={styles.secondaryText}>
+              {verifying ? "Verifying..." : "Verify now"}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
 function DashboardScreen({
   user,
   token,
@@ -337,6 +470,9 @@ function DashboardScreen({
   const [busy, setBusy] = useState(false);
   const [drives, setDrives] = useState<DrivesResult | null>(null);
   const [drivesLoading, setDrivesLoading] = useState(true);
+  const [protection, setProtection] = useState<ProtectionSummary | null>(null);
+  const [protectionLoading, setProtectionLoading] = useState(true);
+  const [verifying, setVerifying] = useState(false);
   const [storageUsed, setStorageUsed] = useState(0);
   const [fileCount, setFileCount] = useState(0);
   const [allFiles, setAllFiles] = useState<BackedUpFile[]>([]);
@@ -347,12 +483,13 @@ function DashboardScreen({
 
   useEffect(() => {
     let cancelled = false;
-    Promise.all([getDrives(token), listFiles(token), listBackups(token)])
-      .then(([driveResult, filesResult, backupsResult]) => {
+    Promise.all([getDrives(token), getProtection(token), listFiles(token), listBackups(token)])
+      .then(([driveResult, protectionResult, filesResult, backupsResult]) => {
         if (cancelled) {
           return;
         }
         setDrives(driveResult);
+        setProtection(protectionResult.protection);
         const files = filesResult.files ?? [];
         setAllFiles(files);
         setStorageUsed(files.reduce((sum, file) => sum + file.size, 0));
@@ -368,6 +505,7 @@ function DashboardScreen({
       .finally(() => {
         if (!cancelled) {
           setDrivesLoading(false);
+          setProtectionLoading(false);
           setJobsLoading(false);
         }
       });
@@ -379,6 +517,32 @@ function DashboardScreen({
   async function refreshJobs() {
     const response = await listBackups(token);
     setJobs(response.jobs ?? []);
+  }
+
+  // runVerification queues a full integrity re-check of every file copy. The
+  // backend worker hashes in the background; a follow-up fetch shortly after
+  // picks up any files already re-verified.
+  async function runVerification() {
+    setVerifying(true);
+    try {
+      const result = await verifyAllCopies(token);
+      setProtection(result.protection);
+      setTimeout(async () => {
+        try {
+          const refreshed = await getProtection(token);
+          setProtection(refreshed.protection);
+        } catch {
+          // Keep the last-known status.
+        }
+      }, 3000);
+    } catch (error) {
+      Alert.alert(
+        "Could not start verification",
+        error instanceof Error ? error.message : "Try again."
+      );
+    } finally {
+      setVerifying(false);
+    }
   }
 
   async function startBackup() {
@@ -461,12 +625,14 @@ function DashboardScreen({
           <RefreshControl
             onRefresh={async () => {
               try {
-                const [driveResult, filesResult, backupsResult] = await Promise.all([
+                const [driveResult, protectionResult, filesResult, backupsResult] = await Promise.all([
                   getDrives(token),
+                  getProtection(token),
                   listFiles(token),
                   listBackups(token)
                 ]);
                 setDrives(driveResult);
+                setProtection(protectionResult.protection);
                 const files = filesResult.files ?? [];
                 setAllFiles(files);
                 setStorageUsed(files.reduce((sum, file) => sum + file.size, 0));
@@ -506,6 +672,17 @@ function DashboardScreen({
             </Pressable>
           </View>
         </View>
+
+      {protectionLoading ? (
+        <ActivityIndicator color={theme.colors.primary} style={styles.userLoading} />
+      ) : protection ? (
+        <ProtectionCard
+          protection={protection}
+          isAdmin={user.isAdmin}
+          onVerify={runVerification}
+          verifying={verifying}
+        />
+      ) : null}
 
       <View style={styles.statusPanel}>
         <View style={styles.storageHeader}>
@@ -4857,6 +5034,75 @@ const createStyles = (theme: Theme) => {
     color: theme.colors.textMuted,
     fontSize: 11,
     lineHeight: 15
+  },
+  protectionHeader: {
+    alignItems: "center",
+    flexDirection: "row",
+    justifyContent: "space-between"
+  },
+  protectionTitleWrap: {
+    flex: 1,
+    gap: 2,
+    marginRight: 10
+  },
+  protectionSubtitle: {
+    color: theme.colors.textMuted,
+    fontSize: 12
+  },
+  protectionBadge: {
+    alignItems: "center",
+    borderRadius: 16,
+    flexDirection: "row",
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5
+  },
+  protectionBadgeText: {
+    fontSize: 12,
+    fontWeight: "800",
+    textTransform: "uppercase"
+  },
+  protectionBig: {
+    fontSize: 26,
+    fontWeight: "800",
+    marginTop: 14
+  },
+  protectionBars: {
+    gap: 8,
+    marginTop: 14
+  },
+  protectionBarRow: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 8
+  },
+  protectionBarLabel: {
+    fontSize: 12,
+    fontWeight: "800",
+    minWidth: 34
+  },
+  protectionBarTrack: {
+    backgroundColor: theme.colors.track,
+    borderRadius: 4,
+    flex: 1,
+    height: 8,
+    overflow: "hidden"
+  },
+  protectionBarFill: {
+    borderRadius: 4,
+    height: 8
+  },
+  protectionBarCount: {
+    color: theme.colors.textMuted,
+    fontSize: 12,
+    minWidth: 24,
+    textAlign: "right"
+  },
+  protectionFooter: {
+    alignItems: "center",
+    flexDirection: "row",
+    justifyContent: "space-between",
+    marginTop: 16
   }
   });
 };

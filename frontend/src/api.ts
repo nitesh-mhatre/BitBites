@@ -68,6 +68,28 @@ export type Folder = {
 export type FileHashResult = {
   file: BackedUpFile;
   verified: boolean;
+  copies: CopyStatus[];
+};
+
+export type CopyStatus = {
+  driveId: number;
+  status: "verified" | "corrupt" | "missing" | "pending" | "verifying";
+  verifiedAt?: string | null;
+};
+
+export type ProtectionSummary = {
+  mode: string;
+  policy: string;
+  copiesRequired: number;
+  totalFiles: number;
+  protectedFiles: number;
+  degradedFiles: number;
+  unprotectedFiles: number;
+  unprotectedBytes: number;
+  /** verified-copy count -> number of files with that many verified copies. */
+  copiesVerified: Record<string, number>;
+  status: "protected" | "attention" | "action_required";
+  lastVerification?: string | null;
 };
 
 export type Playlist = {
@@ -500,6 +522,21 @@ export async function setDriveMode(token: string, mode: string) {
 
 export async function getDeviceStatus(token: string) {
   return request<{ device: DeviceStatus }>("/api/device", {}, token);
+}
+
+export async function getProtection(token: string) {
+  return request<{ protection: ProtectionSummary }>("/api/device/protection", {}, token);
+}
+
+// verifyAllCopies queues a full integrity re-check of every file copy. The
+// background worker performs the hashing; existing statuses are preserved
+// until each file is re-verified.
+export async function verifyAllCopies(token: string) {
+  return request<{ protection: ProtectionSummary }>(
+    "/api/device/verify",
+    { method: "POST" },
+    token
+  );
 }
 
 export async function getStorageSettings(token: string) {

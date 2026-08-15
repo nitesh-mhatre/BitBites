@@ -48,6 +48,20 @@ const (
 	settingDriveMode     = "drive_mode"
 )
 
+// Copy statuses tracked per file+drive in file_copies. A copy is only
+// 'verified' after its bytes hash-match the digest recorded at upload time;
+// 'pending' copies exist but have not been checked yet, and 'verifying' is
+// the transient in-progress state claimed by the background worker.
+const (
+	CopyPending   = "pending"
+	CopyVerifying = "verifying"
+	CopyVerified  = "verified"
+	CopyCorrupt   = "corrupt"
+	CopyMissing   = "missing"
+
+	settingLastVerification = "last_verification"
+)
+
 // Drive is one storage location (e.g. an SD card) holding file bytes.
 // Drive 0 is always the primary data root; extra drives are registered at
 // startup from the environment.
@@ -248,6 +262,23 @@ var migrations = []string{
 	);
 	CREATE INDEX IF NOT EXISTS idx_file_tags_file ON file_tags(file_id);
 	CREATE INDEX IF NOT EXISTS idx_file_tags_tag ON file_tags(tag_id);`,
+	// v12: redundancy copy tracking. file_copies records which drive holds a
+	// copy of each file and whether that copy has been hash-verified, so the
+	// device can report protection status (e.g. 2/2 copies verified) instead
+	// of assuming a mirror write succeeded. verification_queue holds file ids
+	// waiting for a manual or periodic integrity check; the background worker
+	// processes both it and files whose copies are still 'pending'.
+	`CREATE TABLE IF NOT EXISTS file_copies (
+		file_id     INTEGER NOT NULL,
+		drive_id    INTEGER NOT NULL,
+		status      TEXT    NOT NULL,
+		verified_at TEXT,
+		PRIMARY KEY (file_id, drive_id)
+	);
+	CREATE INDEX IF NOT EXISTS idx_file_copies_file ON file_copies(file_id);
+	CREATE TABLE IF NOT EXISTS verification_queue (
+		file_id INTEGER PRIMARY KEY
+	);`,
 }
 
 // Store persists uploaded file metadata in SQLite and their bytes under the
@@ -298,6 +329,10 @@ func NewStore(dbPath, dataRoot string, extraRoots ...string) (*Store, error) {
 	}
 	store.drives = drives
 	if err := store.backfillHashes(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := store.backfillCopies(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -739,6 +774,15 @@ func (s *Store) Create(userID int, name, contentType string, quotaMB int, src io
 		}
 	}
 
+	// Record which drives actually received the bytes as verified copies so
+	// protection status reflects reality instead of assuming mirroring
+	// succeeded. Copies written here were produced from the hashed source in
+	// this same operation; later corruption is caught by verification runs.
+	if err := s.recordCopies(userID, int(id), targets); err != nil {
+		_, _ = s.db.Exec("DELETE FROM files WHERE id = ?", id)
+		return File{}, err
+	}
+
 	// Audio files get their embedded tags extracted so the music player can
 	// show real titles/artists and cover art. Images get GPS coordinates from
 	// EXIF for map navigation. Metadata problems never fail an upload: the
@@ -844,6 +888,12 @@ func (s *Store) Delete(userID, id int) (bool, error) {
 	if _, err := s.db.Exec("DELETE FROM file_tags WHERE file_id = ?", id); err != nil {
 		return true, err
 	}
+	if _, err := s.db.Exec("DELETE FROM file_copies WHERE file_id = ?", id); err != nil {
+		return true, err
+	}
+	if _, err := s.db.Exec("DELETE FROM verification_queue WHERE file_id = ?", id); err != nil {
+		return true, err
+	}
 	for _, d := range s.drives {
 		if err := os.Remove(s.diskPath(d.ID, userID, id)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return true, err
@@ -893,6 +943,14 @@ func (s *Store) DeleteUserData(userID int) (int, error) {
 		}
 	}
 
+	// Copy tracking is per file, so it goes away with the files; queued
+	// verification work for those files is dropped too.
+	if _, err := s.db.Exec("DELETE FROM file_copies WHERE file_id IN (SELECT id FROM files WHERE user_id = ?)", userID); err != nil {
+		return len(ids), err
+	}
+	if _, err := s.db.Exec("DELETE FROM verification_queue WHERE file_id IN (SELECT id FROM files WHERE user_id = ?)", userID); err != nil {
+		return len(ids), err
+	}
 	if _, err := s.db.Exec("DELETE FROM files WHERE user_id = ?", userID); err != nil {
 		return len(ids), err
 	}
@@ -1778,6 +1836,62 @@ func (s *Store) TagsForFiles(userID int, fileIDs []int) (map[int][]string, error
 // that predates the sha256 column (migration v2). Files whose bytes are
 // missing are left with an empty hash so they surface as unverifiable rather
 // than silently "verified".
+// backfillCopies seeds file_copies rows for files that predate copy
+// tracking. Each file's canonical drive is recorded as 'pending' — a copy is
+// present but its bytes have not been hash-verified against the recorded
+// digest — so protection status stays honest until the verification worker
+// checks it.
+func (s *Store) backfillCopies() error {
+	rows, err := s.db.Query(`
+		SELECT f.id, f.drive_id FROM files f
+		WHERE NOT EXISTS (SELECT 1 FROM file_copies c WHERE c.file_id = f.id)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	var pairs [][2]int
+	for rows.Next() {
+		var id, driveID int
+		if err := rows.Scan(&id, &driveID); err != nil {
+			return err
+		}
+		pairs = append(pairs, [2]int{id, driveID})
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for _, pair := range pairs {
+		if _, err := s.db.Exec(
+			"INSERT OR IGNORE INTO file_copies (file_id, drive_id, status, verified_at) VALUES (?, ?, ?, NULL)",
+			pair[0], pair[1], CopyPending,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// recordCopies marks every target drive that actually received the file's
+// bytes as a verified copy. Mirrors that failed during upload are simply
+// absent and show as degraded until a later copy is restored.
+func (s *Store) recordCopies(userID, id int, targets []Drive) error {
+	now := formatTime(time.Now().UTC())
+	for _, drive := range targets {
+		if _, err := os.Stat(s.diskPath(drive.ID, userID, id)); err != nil {
+			continue
+		}
+		if _, err := s.db.Exec(
+			"INSERT OR REPLACE INTO file_copies (file_id, drive_id, status, verified_at) VALUES (?, ?, ?, ?)",
+			id, drive.ID, CopyVerified, now,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) backfillHashes() error {
 	rows, err := s.db.Query("SELECT id, user_id FROM files WHERE sha256 = ''")
 	if err != nil {
@@ -1831,23 +1945,133 @@ func (s *Store) hashOnDisk(userID, id int) (string, error) {
 }
 
 // Verify recomputes the SHA-256 digest of the file's bytes on disk and
-// reports whether it matches the digest recorded at upload time. A file with
-// no recorded digest (legacy record whose backfill could not read the bytes)
-// is reported as verified=false so callers never mistake a missing hash for a
-// good one.
+// reports whether the canonical copy matches the digest recorded at upload
+// time. It also refreshes every tracked copy's status (verified/corrupt/
+// missing) as a side effect so protection data stays current whenever a file
+// is checked. A file with no recorded digest (legacy record whose backfill
+// could not read the bytes) is reported as verified=false so callers never
+// mistake a missing hash for a good one.
 func (s *Store) Verify(userID, id int) (File, bool, error) {
 	f, err := s.Get(userID, id)
 	if err != nil {
 		return File{}, false, err
 	}
-	hash, err := s.hashOnDisk(userID, id)
+	canonical, err := s.verifyFileCopies(userID, f)
 	if errors.Is(err, ErrNotFound) {
 		return File{}, false, ErrNotFound
 	}
 	if err != nil {
 		return File{}, false, err
 	}
-	return f, f.SHA256 != "" && hash == f.SHA256, nil
+	canonicalVerified := false
+	for _, copy := range canonical {
+		if copy.DriveID == f.DriveID {
+			canonicalVerified = copy.Status == CopyVerified
+			break
+		}
+	}
+	return f, canonicalVerified, nil
+}
+
+// VerifyCopies verifies the file and returns the per-copy status after the
+// check, together with whether the canonical copy is intact. Used by the
+// hash endpoint so the UI can show each drive's copy health.
+func (s *Store) VerifyCopies(userID, id int) (File, []CopyStatus, bool, error) {
+	f, err := s.Get(userID, id)
+	if err != nil {
+		return File{}, nil, false, err
+	}
+	copies, err := s.verifyFileCopies(userID, f)
+	if err != nil {
+		return File{}, nil, false, err
+	}
+	canonicalVerified := false
+	for _, copy := range copies {
+		if copy.DriveID == f.DriveID {
+			canonicalVerified = copy.Status == CopyVerified
+			break
+		}
+	}
+	return f, copies, canonicalVerified, nil
+}
+
+// verifyFileCopies hashes the bytes on every tracked drive for the file and
+// updates each copy's status in file_copies. It returns the resulting copy
+// statuses ordered by drive id. A copy whose bytes cannot be read is marked
+// missing; readable bytes that do not match the recorded digest are marked
+// corrupt.
+func (s *Store) verifyFileCopies(userID int, f File) ([]CopyStatus, error) {
+	rows, err := s.db.Query("SELECT drive_id FROM file_copies WHERE file_id = ? ORDER BY drive_id", f.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var driveIDs []int
+	for rows.Next() {
+		var driveID int
+		if err := rows.Scan(&driveID); err != nil {
+			return nil, err
+		}
+		driveIDs = append(driveIDs, driveID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	now := time.Now().UTC()
+	nowStr := formatTime(now)
+	copies := make([]CopyStatus, 0, len(driveIDs))
+	for _, driveID := range driveIDs {
+		status := CopyMissing
+		// Open the bytes on this specific drive only: openBytes would fall
+		// back to another drive's copy, which would wrongly verify a missing
+		// or corrupt copy on this drive.
+		handle, err := os.Open(s.diskPath(driveID, userID, f.ID))
+		if err == nil {
+			hasher := sha256.New()
+			if _, copyErr := io.Copy(hasher, handle); copyErr == nil {
+				hash := hex.EncodeToString(hasher.Sum(nil))
+				switch {
+				case f.SHA256 == "":
+					// No recorded digest to compare against: integrity cannot be
+					// established, so the copy is not verified.
+					status = CopyCorrupt
+				case hash == f.SHA256:
+					status = CopyVerified
+				default:
+					status = CopyCorrupt
+				}
+			}
+			handle.Close()
+		}
+
+		var verifiedAt any
+		var verifiedAtPtr *time.Time
+		if status == CopyVerified {
+			verifiedAt = nowStr
+			verifiedAtPtr = &now
+		}
+		if _, err := s.db.Exec(
+			"UPDATE file_copies SET status = ?, verified_at = ? WHERE file_id = ? AND drive_id = ?",
+			status, verifiedAt, f.ID, driveID,
+		); err != nil {
+			return nil, err
+		}
+		copies = append(copies, CopyStatus{DriveID: driveID, Status: status, VerifiedAt: verifiedAtPtr})
+	}
+	return copies, nil
+}
+
+// RequeueVerification enqueues every tracked file for a fresh integrity check
+// by the background worker. Existing statuses are left untouched until the
+// worker re-verifies each file, so protection never drops to zero while a
+// manual or periodic verification run is in progress.
+func (s *Store) RequeueVerification() error {
+	_, err := s.db.Exec(
+		"INSERT OR IGNORE INTO verification_queue (file_id) SELECT DISTINCT file_id FROM file_copies",
+	)
+	return err
 }
 
 // resetInterruptedThumbnails returns thumbnails that were mid-generation when

@@ -148,6 +148,44 @@ video always pop.
   Dark/Light/System setting or accent picker can be added without refactoring
   screens.
 
+## Phase 2 & 3 Status
+
+Most of Phase 2 is implemented in `backend/`: first-admin auth with sessions
+(`internal/auth`), SQLite + versioned migrations (v1–v12), versioned REST API
+(`/api/...`), multi-drive storage with mirror/independent RAID modes
+(`internal/files`), live device status (CPU/memory/disk), SHA-256 upload
+verification, albums, playlists, documents/tags/folders, music metadata and
+artwork, EXIF GPS, thumbnail caching, backup jobs with WebSocket progress, and
+background workers.
+
+### Protection status (Phase 3 redundancy)
+
+The backend now tracks redundancy per file: the `file_copies` table records
+which drive holds each copy and whether its bytes have been hash-verified, and
+`verification_queue` backs a background integrity worker.
+
+- `GET /api/device/protection` — per-user summary: `status` (`protected` /
+  `attention` / `action_required`), `copiesRequired` (mirror = registered
+  drives, independent = 1), counts of protected/degraded/unprotected files,
+  the verified-copies histogram, and `lastVerification`. A verified copy only
+  counts while its drive is online, so pulling an SD card drops protection
+  immediately.
+- `POST /api/device/verify` (admin) — queues a full re-hash of every copy;
+  the worker runs in the background and existing statuses are preserved until
+  each file is re-checked, so protection never drops to zero mid-run.
+- `GET /api/files/{id}/hash` — now returns per-copy status (`verified` /
+  `corrupt` / `missing`) in addition to the canonical `verified` flag.
+
+The Dashboard shows a Protection hero card (status pill, `N/M files
+protected`, the `2/2 · 1/2 · 0/2` verified-copies breakdown, last-verification
+time, and a Verify-now action for admins).
+
+### Remaining Phase 3 work
+
+Copy re-synchronization after SD reinsertion, periodic (nightly) integrity
+scheduling, storage-full estimation before backup, retention/deletion policy
+UI, notifications, diagnostics report, and rate limiting.
+
 ## Planning
 
 Project tasks, progress notes, bug tracking, and milestone checklists live in `planner/`.

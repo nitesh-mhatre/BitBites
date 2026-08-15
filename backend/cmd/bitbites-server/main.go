@@ -70,6 +70,13 @@ func main() {
 	thumbWorker.Start()
 	defer thumbWorker.Stop()
 
+	// The verification worker re-hashes every tracked file copy in the
+	// background so protection status reflects verified redundancy (e.g. 2/2
+	// copies) instead of assumed redundancy. It never blocks the API.
+	verifyWorker := files.NewVerificationWorker(fileStore)
+	verifyWorker.Start()
+	defer verifyWorker.Stop()
+
 	// Live backup progress: the worker broadcasts job events over a
 	// WebSocket so the dashboard updates in real time instead of polling.
 	hub := backup.NewHub()

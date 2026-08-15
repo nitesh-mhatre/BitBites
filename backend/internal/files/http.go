@@ -285,7 +285,7 @@ func RegisterRoutes(mux *http.ServeMux, store *Store, authStore *auth.Store) {
 			return
 		}
 
-		f, verified, err := store.Verify(user.ID, id)
+		f, copies, verified, err := store.VerifyCopies(user.ID, id)
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
 				auth.WriteError(w, http.StatusNotFound, "file not found")
@@ -294,7 +294,7 @@ func RegisterRoutes(mux *http.ServeMux, store *Store, authStore *auth.Store) {
 			auth.WriteError(w, http.StatusInternalServerError, "could not verify file")
 			return
 		}
-		auth.WriteJSON(w, http.StatusOK, map[string]any{"file": f, "verified": verified})
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"file": f, "verified": verified, "copies": copies})
 	})
 
 	mux.HandleFunc("GET /api/drives", func(w http.ResponseWriter, r *http.Request) {
@@ -357,6 +357,49 @@ func RegisterRoutes(mux *http.ServeMux, store *Store, authStore *auth.Store) {
 			return
 		}
 		auth.WriteJSON(w, http.StatusOK, map[string]any{"device": store.DeviceStatus()})
+	})
+
+	// Protection is the redundancy snapshot for the signed-in user: how many
+	// of their files meet the configured copy policy and how many verified
+	// copies each has. It powers the Home protection status card.
+	mux.HandleFunc("GET /api/device/protection", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+		protection, err := store.Protection(user.ID)
+		if err != nil {
+			auth.WriteError(w, http.StatusInternalServerError, "could not compute protection status")
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"protection": protection})
+	})
+
+	// POST /api/device/verify queues a full integrity check of every tracked
+	// file copy. The background worker performs the hashing; existing copy
+	// statuses are preserved until each file is re-checked, so protection
+	// never drops to zero while a run is in progress.
+	mux.HandleFunc("POST /api/device/verify", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+		if !user.IsAdmin {
+			auth.WriteError(w, http.StatusForbidden, "admin privileges required")
+			return
+		}
+		if err := store.RequeueVerification(); err != nil {
+			auth.WriteError(w, http.StatusInternalServerError, "could not queue verification")
+			return
+		}
+		protection, err := store.Protection(user.ID)
+		if err != nil {
+			auth.WriteError(w, http.StatusInternalServerError, "could not compute protection status")
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"protection": protection})
 	})
 
 	mux.HandleFunc("GET /api/settings", func(w http.ResponseWriter, r *http.Request) {
