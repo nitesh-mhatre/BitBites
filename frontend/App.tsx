@@ -1,6 +1,6 @@
 import { Ionicons } from "@expo/vector-icons";
 import { createBottomTabNavigator } from "@react-navigation/bottom-tabs";
-import { NavigationContainer } from "@react-navigation/native";
+import { NavigationContainer, useNavigation } from "@react-navigation/native";
 import { useEvent } from "expo";
 import * as DocumentPicker from "expo-document-picker";
 import { File, Paths } from "expo-file-system";
@@ -31,7 +31,7 @@ import {
   useWindowDimensions,
   View
 } from "react-native";
-import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
+import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 
 import {
   addAlbumPhoto,
@@ -480,6 +480,16 @@ function DashboardScreen({
   const [jobsLoading, setJobsLoading] = useState(true);
   const [creating, setCreating] = useState(false);
   const [selectedJob, setSelectedJob] = useState<BackupJobWithItems | null>(null);
+  const navigation = useNavigation<any>();
+  const [syncSettings, setSyncSettings] = useState<SyncSettings>(DEFAULT_SYNC_SETTINGS);
+
+  useEffect(() => {
+    loadSyncSettings()
+      .then(setSyncSettings)
+      .catch(() => {
+        // Defaults apply when storage is unavailable.
+      });
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -517,6 +527,24 @@ function DashboardScreen({
   async function refreshJobs() {
     const response = await listBackups(token);
     setJobs(response.jobs ?? []);
+  }
+
+  // reloadAll refreshes every dashboard dataset; used by pull-to-refresh and
+  // the hero's Scan quick action.
+  async function reloadAll() {
+    const [driveResult, protectionResult, filesResult, backupsResult] = await Promise.all([
+      getDrives(token),
+      getProtection(token),
+      listFiles(token),
+      listBackups(token)
+    ]);
+    setDrives(driveResult);
+    setProtection(protectionResult.protection);
+    const files = filesResult.files ?? [];
+    setAllFiles(files);
+    setStorageUsed(files.reduce((sum, file) => sum + file.size, 0));
+    setFileCount(files.length);
+    setJobs(backupsResult.jobs ?? []);
   }
 
   // runVerification queues a full integrity re-check of every file copy. The
@@ -617,30 +645,45 @@ function DashboardScreen({
   const nearFull = quotaBytes > 0 && usedFraction >= 0.9;
   const typeStats = fileTypeStats(allFiles, theme.colors);
 
+  const todayKey = new Date().toDateString();
+  const backedUpToday = allFiles.filter(
+    (file) => new Date(file.createdAt).toDateString() === todayKey
+  ).length;
+  const quotaLabel = quotaBytes > 0 ? formatBytes(quotaBytes) : "unlimited";
+  const allDrivesOnline = drives ? drives.drives.every((drive) => drive.online) : false;
+  const recentJobs = jobs.slice(0, 3);
+
+  const quickActions: {
+    label: string;
+    icon: React.ComponentProps<typeof Ionicons>["name"];
+    onPress: () => void;
+  }[] = [
+    { label: "Gallery", icon: "images", onPress: () => navigation.navigate("Gallery") },
+    { label: "Upload", icon: "cloud-upload", onPress: () => navigation.navigate("Documents") },
+    { label: "Music", icon: "musical-notes", onPress: () => navigation.navigate("Music") },
+    {
+      label: "Scan",
+      icon: "scan",
+      onPress: () => {
+        reloadAll().catch((error) =>
+          Alert.alert("Could not scan", error instanceof Error ? error.message : "Try again.")
+        );
+      }
+    }
+  ];
+
+  const waveHeights = [8, 18, 12, 28, 17, 34, 22, 29, 13, 25, 9, 20];
+
   return (
     <View style={styles.galleryRoot}>
       <ScrollView
         contentContainerStyle={styles.galleryContent}
         refreshControl={
           <RefreshControl
-            onRefresh={async () => {
-              try {
-                const [driveResult, protectionResult, filesResult, backupsResult] = await Promise.all([
-                  getDrives(token),
-                  getProtection(token),
-                  listFiles(token),
-                  listBackups(token)
-                ]);
-                setDrives(driveResult);
-                setProtection(protectionResult.protection);
-                const files = filesResult.files ?? [];
-                setAllFiles(files);
-                setStorageUsed(files.reduce((sum, file) => sum + file.size, 0));
-                setFileCount(files.length);
-                setJobs(backupsResult.jobs ?? []);
-              } catch (error) {
-                Alert.alert("Refresh failed", error instanceof Error ? error.message : "Try again.");
-              }
+            onRefresh={() => {
+              reloadAll().catch((error) =>
+                Alert.alert("Refresh failed", error instanceof Error ? error.message : "Try again.")
+              );
             }}
             refreshing={drivesLoading || jobsLoading}
             tintColor={theme.colors.primary}
@@ -648,28 +691,203 @@ function DashboardScreen({
         }
         style={styles.galleryScroll}
       >
-        <View style={styles.galleryHeader}>
-          <View>
-            <Text style={styles.adminTitle}>Dashboard</Text>
-            <Text style={styles.gallerySubtitle}>Signed in as {user.username}</Text>
-          </View>
-          <View style={styles.headerActions}>
-            <View style={styles.roleBadge}>
-              <Text style={styles.roleBadgeText}>{user.isAdmin ? "Admin" : "Standard"}</Text>
+        <View style={styles.dashGreeting}>
+          <Text style={styles.dashGreetingName}>Hi {user.username},</Text>
+          <Text style={styles.dashGreetingSub}>Your memories are safe 🌿</Text>
+        </View>
+
+        <View style={styles.heroCard}>
+          <View style={styles.heroGlow} />
+          <View style={styles.heroRing} />
+          <View style={styles.heroRingSmall} />
+          <View style={styles.heroContent}>
+            <View style={styles.heroStatusPill}>
+              <View style={styles.heroStatusDot} />
+              <Text style={styles.heroStatusText}>DEVICE ONLINE</Text>
             </View>
+            <Text style={styles.heroTitle}>
+              Your digital life.{"\n"}Always backed up.
+            </Text>
+            <Text style={styles.heroBody}>
+              BitBites is protecting your photos, documents and music automatically.
+            </Text>
             <Pressable
               disabled={creating}
               onPress={startBackup}
               style={({ pressed }) => [
-                styles.primaryButton,
-                styles.smallButton,
-                styles.headerButton,
+                styles.heroButton,
                 pressed && styles.pressed,
                 creating && styles.disabled
               ]}
             >
-              <Text style={styles.primaryText}>{creating ? "Starting..." : "Back up now"}</Text>
+              <Text style={styles.heroButtonText}>
+                {creating ? "Backing up..." : "☁ Back up now"}
+              </Text>
             </Pressable>
+          </View>
+          <View style={styles.heroDevice}>
+            <Text style={styles.heroDeviceLabel}>BITBITES</Text>
+            <View style={styles.heroDeviceLine}>
+              <View style={styles.heroDeviceFill} />
+            </View>
+            <View style={styles.heroDeviceDot} />
+          </View>
+          <View style={styles.heroWave}>
+            {waveHeights.map((height, index) => (
+              <View key={index} style={[styles.heroWaveBar, { height }]} />
+            ))}
+          </View>
+        </View>
+
+        <View style={styles.metricsRow}>
+          <View style={styles.metricCard}>
+            <View style={styles.metricTitleRow}>
+              <Text style={styles.metricTitle}>BACKED UP TODAY</Text>
+              <Text style={styles.metricLive}>● LIVE</Text>
+            </View>
+            <Text style={styles.metricValue}>{backedUpToday}</Text>
+            <Text style={styles.metricSub}>files protected today</Text>
+            <View style={styles.tinyBar}>
+              <View
+                style={[
+                  styles.tinyBarFill,
+                  { width: backedUpToday > 0 ? "67%" : "3%" }
+                ]}
+              />
+            </View>
+          </View>
+          <View style={[styles.metricCard, styles.metricCardStorage]}>
+            <View>
+              <View style={styles.metricTitleRow}>
+                <Text style={styles.metricTitle}>STORAGE</Text>
+              </View>
+              <Text style={styles.metricValue}>{formatBytes(storageUsed)}</Text>
+              <Text style={styles.metricSub}>of {quotaLabel} used</Text>
+            </View>
+            <View style={styles.ring}>
+              <View style={styles.ringInner}>
+                <Text style={styles.ringText}>{percentUsed}%</Text>
+              </View>
+            </View>
+          </View>
+        </View>
+
+        <View style={styles.quickRow}>
+          {quickActions.map((action) => (
+            <Pressable
+              key={action.label}
+              onPress={action.onPress}
+              style={({ pressed }) => [styles.quickCard, pressed && styles.pressed]}
+            >
+              <View style={styles.quickIcon}>
+                <Ionicons color={theme.colors.primary} name={action.icon} size={16} />
+              </View>
+              <Text style={styles.quickLabel}>{action.label}</Text>
+            </Pressable>
+          ))}
+        </View>
+
+        <View style={styles.dashSection}>
+          <Text style={styles.dashSectionTitle}>Recent activity</Text>
+          <Text style={styles.dashSectionLink}>View all</Text>
+        </View>
+        <View style={styles.activityCard}>
+          {jobsLoading ? (
+            <ActivityIndicator color={theme.colors.primary} style={styles.userLoading} />
+          ) : recentJobs.length === 0 ? (
+            <View style={styles.activityRow}>
+              <View style={styles.activityIcon}>
+                <Ionicons color={theme.colors.primary} name="cloud-upload" size={16} />
+              </View>
+              <View style={styles.activityTextWrap}>
+                <Text style={styles.activityTitle}>No backups yet</Text>
+                <Text style={styles.activitySub}>Tap “Back up now” to protect your files.</Text>
+              </View>
+            </View>
+          ) : (
+            recentJobs.map((job, index) => (
+              <View
+                key={job.id}
+                style={[
+                  styles.activityRow,
+                  index === recentJobs.length - 1 && styles.activityRowLast
+                ]}
+              >
+                <View style={styles.activityIcon}>
+                  <Ionicons
+                    color={
+                      job.status === "completed"
+                        ? theme.colors.success
+                        : job.status === "failed"
+                          ? theme.colors.danger
+                          : theme.colors.primary
+                    }
+                    name={
+                      job.status === "completed"
+                        ? "checkmark-done"
+                        : job.status === "failed"
+                          ? "alert-circle"
+                          : "sync"
+                    }
+                    size={16}
+                  />
+                </View>
+                <View style={styles.activityTextWrap}>
+                  <Text numberOfLines={1} style={styles.activityTitle}>
+                    {job.name}
+                  </Text>
+                  <Text style={styles.activitySub}>
+                    {new Date(job.createdAt).toLocaleString()} · {progressLabel(job)}
+                  </Text>
+                </View>
+                {job.status === "completed" ? (
+                  <Text style={styles.activityDone}>✓</Text>
+                ) : (
+                  <Text style={[styles.activityStatus, { color: jobStatusColor(job.status) }]}>
+                    {job.status}
+                  </Text>
+                )}
+              </View>
+            ))
+          )}
+        </View>
+
+        <View style={styles.dashSection}>
+          <Text style={styles.dashSectionTitle}>Device health</Text>
+          {drives && allDrivesOnline ? <Text style={styles.dashSectionLink}>Healthy</Text> : null}
+        </View>
+        <View style={styles.activityCard}>
+          <View style={styles.activityRow}>
+            <View style={styles.activityIcon}>
+              <Ionicons color={theme.colors.primary} name="hardware-chip" size={16} />
+            </View>
+            <View style={styles.activityTextWrap}>
+              <Text style={styles.activityTitle}>Storage drive</Text>
+              <Text style={styles.activitySub}>
+                {drives
+                  ? `${drives.drives.length} ${drives.drives.length === 1 ? "drive" : "drives"} connected`
+                  : "Loading drives…"}
+              </Text>
+            </View>
+            <Text style={[styles.activityDone, drives && !allDrivesOnline && styles.activityWarn]}>
+              {drives ? (allDrivesOnline ? "●" : "○") : ""}
+            </Text>
+          </View>
+          <View style={[styles.activityRow, styles.activityRowLast]}>
+            <View style={styles.activityIcon}>
+              <Ionicons color={theme.colors.primary} name="sync" size={16} />
+            </View>
+            <View style={styles.activityTextWrap}>
+              <Text style={styles.activityTitle}>Automatic backup</Text>
+              <Text style={styles.activitySub}>
+                {syncSettings.enabled
+                  ? `Every ${syncSettings.intervalMinutes} minutes`
+                  : "Off"}
+              </Text>
+            </View>
+            <Text style={[styles.activityDone, !syncSettings.enabled && styles.activityWarn]}>
+              {syncSettings.enabled ? "ON" : "OFF"}
+            </Text>
           </View>
         </View>
 
@@ -950,6 +1168,36 @@ function ScreenShell({ children }: { children: React.ReactNode }) {
   return <SafeAreaView edges={["top"]} style={styles.safeArea}>{children}</SafeAreaView>;
 }
 
+// TabIcon renders the tab-bar glyph inside a soft rounded pill when the tab is
+// active, matching the BitBites mobile design language.
+function TabIcon({
+  color,
+  focused,
+  name
+}: {
+  color: string;
+  focused: boolean;
+  name: React.ComponentProps<typeof Ionicons>["name"];
+}) {
+  const { theme } = useTheme();
+  return (
+    <View
+      style={[
+        {
+          alignItems: "center",
+          borderRadius: 10,
+          height: 30,
+          justifyContent: "center",
+          width: 30
+        },
+        focused && { backgroundColor: theme.colors.primarySoft }
+      ]}
+    >
+      <Ionicons name={name} color={color} size={focused ? 19 : 21} />
+    </View>
+  );
+}
+
 function MainTabs({
   user,
   token,
@@ -960,6 +1208,7 @@ function MainTabs({
   onLogout: () => Promise<void>;
 }) {
   const { theme } = useTheme();
+  const insets = useSafeAreaInsets();
   useSyncScheduler(token);
   return (
     <Tab.Navigator
@@ -968,16 +1217,24 @@ function MainTabs({
         headerShown: false,
         tabBarActiveTintColor: theme.colors.primary,
         tabBarInactiveTintColor: theme.colors.textMuted,
+        tabBarHideOnKeyboard: true,
+        tabBarLabelStyle: {
+          fontSize: 11,
+          fontWeight: "700"
+        },
         tabBarStyle: {
           backgroundColor: theme.colors.card,
-          borderTopColor: theme.colors.border
+          borderTopColor: theme.colors.border,
+          height: 64 + insets.bottom,
+          paddingBottom: insets.bottom,
+          paddingTop: 6
         }
       }}
     >
       <Tab.Screen
         name="Dashboard"
         options={{
-          tabBarIcon: ({ color, size }) => <Ionicons name="home" color={color} size={size} />
+          tabBarIcon: ({ color, focused }) => <TabIcon color={color} focused={focused} name="home" />
         }}
       >
         {() => (
@@ -989,7 +1246,7 @@ function MainTabs({
       <Tab.Screen
         name="Gallery"
         options={{
-          tabBarIcon: ({ color, size }) => <Ionicons name="images" color={color} size={size} />
+          tabBarIcon: ({ color, focused }) => <TabIcon color={color} focused={focused} name="images" />
         }}
       >
         {() => (
@@ -1001,7 +1258,9 @@ function MainTabs({
       <Tab.Screen
         name="Documents"
         options={{
-          tabBarIcon: ({ color, size }) => <Ionicons name="document-text" color={color} size={size} />
+          tabBarIcon: ({ color, focused }) => (
+            <TabIcon color={color} focused={focused} name="document-text" />
+          )
         }}
       >
         {() => (
@@ -1013,7 +1272,9 @@ function MainTabs({
       <Tab.Screen
         name="Music"
         options={{
-          tabBarIcon: ({ color, size }) => <Ionicons name="musical-notes" color={color} size={size} />
+          tabBarIcon: ({ color, focused }) => (
+            <TabIcon color={color} focused={focused} name="musical-notes" />
+          )
         }}
       >
         {() => (
@@ -1025,7 +1286,7 @@ function MainTabs({
       <Tab.Screen
         name="Settings"
         options={{
-          tabBarIcon: ({ color, size }) => <Ionicons name="settings" color={color} size={size} />
+          tabBarIcon: ({ color, focused }) => <TabIcon color={color} focused={focused} name="settings" />
         }}
       >
         {() => (
@@ -1037,11 +1298,11 @@ function MainTabs({
       {user.isAdmin ? (
         <Tab.Screen
           name="Admin"
-          options={{
-            tabBarIcon: ({ color, size }) => (
-              <Ionicons name="shield-checkmark" color={color} size={size} />
-            )
-          }}
+        options={{
+          tabBarIcon: ({ color, focused }) => (
+            <TabIcon color={color} focused={focused} name="shield-checkmark" />
+          )
+        }}
         >
           {() => (
             <ScreenShell>
@@ -3357,8 +3618,8 @@ function SettingsScreen({ user }: { user: AuthUser }) {
         <View style={styles.statusPanel}>
           <Text style={styles.panelTitle}>Appearance</Text>
           <Text style={styles.panelBody}>
-            Choose the BitBites theme. The Vault theme is the default; your choice is saved on this
-            device.
+            Choose the BitBites theme. The Graphic theme is the default; your choice is saved on
+            this device.
           </Text>
           <View style={styles.themeGrid}>
             {themeList.map((item) => {
@@ -3955,7 +4216,7 @@ const createStyles = (theme: Theme) => {
   formCard: {
     backgroundColor: theme.colors.card,
     borderColor: theme.colors.border,
-    borderRadius: 16,
+    borderRadius: 20,
     borderWidth: 1,
     elevation: 2,
     gap: 12,
@@ -4004,7 +4265,7 @@ const createStyles = (theme: Theme) => {
   primaryButton: {
     alignItems: "center",
     backgroundColor: theme.colors.primary,
-    borderRadius: 10,
+    borderRadius: 14,
     elevation: 3,
     minHeight: 52,
     justifyContent: "center",
@@ -4062,6 +4323,384 @@ const createStyles = (theme: Theme) => {
     color: theme.colors.textSecondary,
     fontSize: 14,
     marginTop: 2
+  },
+  dashGreeting: {
+    marginBottom: 14,
+    marginTop: 4
+  },
+  dashGreetingName: {
+    color: theme.colors.text,
+    fontSize: 26,
+    fontWeight: "900",
+    letterSpacing: -0.5
+  },
+  dashGreetingSub: {
+    color: theme.colors.textMuted,
+    fontSize: 13,
+    marginTop: 4
+  },
+  heroCard: {
+    backgroundColor: theme.gradient.start,
+    borderRadius: theme.radius.xl,
+    elevation: 6,
+    height: 252,
+    overflow: "hidden",
+    position: "relative",
+    shadowColor: theme.colors.primary,
+    shadowOffset: { width: 0, height: 12 },
+    shadowOpacity: 0.3,
+    shadowRadius: 20
+  },
+  heroGlow: {
+    backgroundColor: theme.colors.secondary,
+    borderRadius: 150,
+    height: 300,
+    opacity: 0.16,
+    position: "absolute",
+    right: -130,
+    top: -110,
+    width: 300
+  },
+  heroRing: {
+    borderColor: "rgba(255, 255, 255, 0.18)",
+    borderRadius: 145,
+    borderWidth: 1,
+    height: 290,
+    position: "absolute",
+    right: -120,
+    top: -100,
+    width: 290
+  },
+  heroRingSmall: {
+    backgroundColor: "rgba(255, 255, 255, 0.05)",
+    borderColor: "rgba(255, 255, 255, 0.14)",
+    borderRadius: 100,
+    borderWidth: 1,
+    bottom: -70,
+    height: 200,
+    position: "absolute",
+    right: -50,
+    width: 200
+  },
+  heroContent: {
+    padding: 18,
+    position: "relative",
+    zIndex: 3
+  },
+  heroStatusPill: {
+    alignItems: "center",
+    alignSelf: "flex-start",
+    backgroundColor: "rgba(255, 255, 255, 0.12)",
+    borderColor: "rgba(255, 255, 255, 0.3)",
+    borderRadius: theme.radius.pill,
+    borderWidth: 1,
+    flexDirection: "row",
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 6
+  },
+  heroStatusDot: {
+    backgroundColor: "#52F39E",
+    borderRadius: 4,
+    height: 7,
+    shadowColor: "#52F39E",
+    shadowOpacity: 0.9,
+    shadowRadius: 6,
+    width: 7
+  },
+  heroStatusText: {
+    color: "#FFFFFF",
+    fontSize: 10,
+    fontWeight: "900",
+    letterSpacing: 0.6
+  },
+  heroTitle: {
+    color: "#FFFFFF",
+    fontSize: 27,
+    fontWeight: "900",
+    letterSpacing: -0.5,
+    lineHeight: 30,
+    marginTop: 16
+  },
+  heroBody: {
+    color: "#D5EEE4",
+    fontSize: 12,
+    lineHeight: 17,
+    marginTop: 6,
+    maxWidth: 230
+  },
+  heroButton: {
+    alignItems: "center",
+    alignSelf: "flex-start",
+    backgroundColor: "#FFFFFF",
+    borderRadius: theme.radius.md,
+    elevation: 3,
+    marginTop: 14,
+    paddingHorizontal: 16,
+    paddingVertical: 11,
+    shadowColor: "#003D28",
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.35,
+    shadowRadius: 10
+  },
+  heroButtonText: {
+    color: theme.colors.primary,
+    fontSize: 13,
+    fontWeight: "900"
+  },
+  heroDevice: {
+    backgroundColor: "#0B100D",
+    borderRadius: 18,
+    bottom: 18,
+    height: 88,
+    paddingLeft: 14,
+    paddingTop: 15,
+    position: "absolute",
+    right: 16,
+    transform: [{ rotate: "-8deg" }],
+    width: 132
+  },
+  heroDeviceLabel: {
+    color: "#738078",
+    fontSize: 7,
+    fontWeight: "800",
+    letterSpacing: 1.5
+  },
+  heroDeviceLine: {
+    backgroundColor: "#26302B",
+    borderRadius: 4,
+    bottom: 15,
+    height: 3,
+    left: 14,
+    overflow: "hidden",
+    position: "absolute",
+    right: 38
+  },
+  heroDeviceFill: {
+    backgroundColor: "#22D37E",
+    height: "100%",
+    width: "58%"
+  },
+  heroDeviceDot: {
+    backgroundColor: "#39EE92",
+    borderRadius: 4,
+    bottom: 14,
+    height: 8,
+    position: "absolute",
+    right: 15,
+    shadowColor: "#39EE92",
+    shadowOpacity: 0.9,
+    shadowRadius: 7,
+    width: 8
+  },
+  heroWave: {
+    alignItems: "flex-end",
+    bottom: 8,
+    flexDirection: "row",
+    gap: 3,
+    left: 18,
+    opacity: 0.55,
+    position: "absolute",
+    width: 125
+  },
+  heroWaveBar: {
+    backgroundColor: "#B8F36B",
+    borderRadius: 8,
+    width: 4
+  },
+  metricsRow: {
+    flexDirection: "row",
+    gap: 10,
+    marginTop: 10
+  },
+  metricCard: {
+    backgroundColor: theme.colors.card,
+    borderColor: theme.colors.border,
+    borderRadius: theme.radius.lg,
+    borderWidth: 1,
+    elevation: 2,
+    flex: 1,
+    padding: 14,
+    shadowColor: theme.colors.scrim,
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.06,
+    shadowRadius: 14
+  },
+  metricCardStorage: {
+    alignItems: "center",
+    flexDirection: "row",
+    justifyContent: "space-between"
+  },
+  metricTitleRow: {
+    alignItems: "center",
+    flexDirection: "row",
+    justifyContent: "space-between"
+  },
+  metricTitle: {
+    color: theme.colors.textMuted,
+    fontSize: 10,
+    fontWeight: "800",
+    letterSpacing: 0.4
+  },
+  metricLive: {
+    color: theme.colors.success,
+    fontSize: 10,
+    fontWeight: "900"
+  },
+  metricValue: {
+    color: theme.colors.text,
+    fontSize: 25,
+    fontWeight: "900",
+    marginTop: 4
+  },
+  metricSub: {
+    color: theme.colors.textMuted,
+    fontSize: 10,
+    marginTop: 2
+  },
+  tinyBar: {
+    backgroundColor: theme.colors.track,
+    borderRadius: theme.radius.pill,
+    height: 6,
+    marginTop: 8,
+    overflow: "hidden"
+  },
+  tinyBarFill: {
+    backgroundColor: theme.colors.primary,
+    borderRadius: theme.radius.pill,
+    height: "100%"
+  },
+  ring: {
+    borderColor: theme.colors.primary,
+    borderRadius: 28,
+    borderWidth: 6,
+    height: 56,
+    position: "relative",
+    width: 56
+  },
+  ringInner: {
+    alignItems: "center",
+    backgroundColor: theme.colors.card,
+    borderRadius: 22,
+    height: 44,
+    justifyContent: "center",
+    left: 0,
+    position: "absolute",
+    top: 0,
+    width: 44
+  },
+  ringText: {
+    color: theme.colors.text,
+    fontSize: 11,
+    fontWeight: "900"
+  },
+  quickRow: {
+    flexDirection: "row",
+    gap: 8,
+    marginTop: 10
+  },
+  quickCard: {
+    alignItems: "center",
+    backgroundColor: theme.colors.card,
+    borderColor: theme.colors.border,
+    borderRadius: theme.radius.lg,
+    borderWidth: 1,
+    elevation: 2,
+    flex: 1,
+    paddingVertical: 10,
+    shadowColor: theme.colors.scrim,
+    shadowOffset: { width: 0, height: 5 },
+    shadowOpacity: 0.05,
+    shadowRadius: 12
+  },
+  quickIcon: {
+    alignItems: "center",
+    backgroundColor: theme.colors.primarySoft,
+    borderRadius: 12,
+    height: 34,
+    justifyContent: "center",
+    marginBottom: 5,
+    width: 34
+  },
+  quickLabel: {
+    color: theme.colors.text,
+    fontSize: 9,
+    fontWeight: "900"
+  },
+  dashSection: {
+    alignItems: "center",
+    flexDirection: "row",
+    justifyContent: "space-between",
+    marginBottom: 9,
+    marginTop: 18
+  },
+  dashSectionTitle: {
+    color: theme.colors.text,
+    fontSize: 14,
+    fontWeight: "800"
+  },
+  dashSectionLink: {
+    color: theme.colors.primary,
+    fontSize: 11,
+    fontWeight: "900"
+  },
+  activityCard: {
+    backgroundColor: theme.colors.card,
+    borderColor: theme.colors.border,
+    borderRadius: theme.radius.lg,
+    borderWidth: 1,
+    elevation: 2,
+    paddingHorizontal: 13,
+    paddingVertical: 4,
+    shadowColor: theme.colors.scrim,
+    shadowOffset: { width: 0, height: 5 },
+    shadowOpacity: 0.05,
+    shadowRadius: 12
+  },
+  activityRow: {
+    alignItems: "center",
+    borderBottomColor: theme.colors.divider,
+    borderBottomWidth: 1,
+    flexDirection: "row",
+    gap: 9,
+    paddingVertical: 11
+  },
+  activityRowLast: {
+    borderBottomWidth: 0
+  },
+  activityIcon: {
+    alignItems: "center",
+    backgroundColor: theme.colors.primarySoft,
+    borderRadius: 11,
+    height: 33,
+    justifyContent: "center",
+    width: 33
+  },
+  activityTextWrap: {
+    flex: 1
+  },
+  activityTitle: {
+    color: theme.colors.text,
+    fontSize: 12,
+    fontWeight: "700"
+  },
+  activitySub: {
+    color: theme.colors.textMuted,
+    fontSize: 10,
+    marginTop: 2
+  },
+  activityDone: {
+    color: theme.colors.success,
+    fontSize: 12,
+    fontWeight: "900"
+  },
+  activityWarn: {
+    color: theme.colors.warning
+  },
+  activityStatus: {
+    fontSize: 11,
+    fontWeight: "800",
+    textTransform: "capitalize"
   },
   photoCountBadge: {
     backgroundColor: theme.colors.primary,
@@ -4221,7 +4860,7 @@ const createStyles = (theme: Theme) => {
     alignItems: "center",
     backgroundColor: theme.colors.card,
     borderColor: theme.colors.border,
-    borderRadius: 10,
+    borderRadius: 14,
     borderWidth: 1,
     flexDirection: "row",
     gap: 8,
@@ -4244,7 +4883,7 @@ const createStyles = (theme: Theme) => {
     alignItems: "center",
     backgroundColor: theme.colors.card,
     borderColor: theme.colors.border,
-    borderRadius: 16,
+    borderRadius: 20,
     borderWidth: 1,
     flexDirection: "row",
     gap: 5,
@@ -4496,7 +5135,7 @@ const createStyles = (theme: Theme) => {
     alignItems: "center",
     backgroundColor: theme.colors.primary,
     borderRadius: 30,
-    bottom: 24,
+    bottom: 96,
     elevation: 6,
     height: 60,
     justifyContent: "center",
@@ -4679,7 +5318,7 @@ const createStyles = (theme: Theme) => {
   },
   adminScrollContent: {
     gap: 16,
-    paddingBottom: 24,
+    paddingBottom: 96,
     paddingHorizontal: 24
   },
   userLoading: {
@@ -4743,7 +5382,7 @@ const createStyles = (theme: Theme) => {
   statusPanel: {
     backgroundColor: theme.colors.card,
     borderColor: theme.colors.border,
-    borderRadius: 8,
+    borderRadius: 18,
     borderWidth: 1,
     padding: 18
   },
@@ -4767,7 +5406,7 @@ const createStyles = (theme: Theme) => {
   secondaryButton: {
     alignItems: "center",
     borderColor: theme.colors.primary,
-    borderRadius: 8,
+    borderRadius: 12,
     borderWidth: 1,
     minHeight: 52,
     justifyContent: "center"
@@ -4791,7 +5430,7 @@ const createStyles = (theme: Theme) => {
   },
   modalCard: {
     backgroundColor: theme.colors.card,
-    borderRadius: 16,
+    borderRadius: 20,
     gap: 12,
     padding: 20
   },

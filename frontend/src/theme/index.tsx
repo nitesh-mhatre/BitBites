@@ -21,7 +21,7 @@ import type { ReactNode } from "react";
  * the Phase 1 design document.
  */
 
-export type ThemeName = "c1" | "light" | "midnight" | "ocean" | "minimal" | "highContrast";
+export type ThemeName = "c1" | "aurora" | "light" | "midnight" | "ocean" | "minimal" | "highContrast";
 
 export interface ThemeColors {
   /** App background. */
@@ -154,8 +154,8 @@ const spacing = {
 } as const;
 
 const radius = {
-  sm: 10,
-  md: 14,
+  sm: 12,
+  md: 16,
   lg: 20,
   xl: 26,
   pill: 999
@@ -185,49 +185,99 @@ const darkOverlays = {
 };
 
 /**
- * C1 — Default dark "digital vault" theme. The default BitBites theme.
+ * C1 — "Graphic" mobile design. The default BitBites theme, matching the
+ * BitBites_Mobile_Graphic_Variant design: light green-tinted surfaces, white
+ * cards and a deep-emerald hero.
  */
 const c1: Theme = {
   name: "c1",
-  label: "Vault",
-  description: "Dark premium vault — the default BitBites theme.",
-  dark: true,
+  label: "Graphic",
+  description: "Fresh green design — light surfaces with a deep emerald hero.",
+  dark: false,
   spacing,
   radius,
   typography,
-  gradient: { start: "#38BDF8", end: "#6366F1" },
+  gradient: { start: "#043825", end: "#15B86E" },
   colors: {
-    background: "#0B0F14",
-    surface: "#111720",
-    card: "#151C25",
-    elevated: "#1B2430",
-    border: "rgba(255, 255, 255, 0.08)",
-    borderStrong: "rgba(255, 255, 255, 0.14)",
-    divider: "rgba(255, 255, 255, 0.07)",
-    text: "#F4F7FA",
-    textSecondary: "#9AA6B2",
-    textMuted: "#687481",
-    textFaint: "#4E5966",
+    background: "#F4F8F6",
+    surface: "#EAF1ED",
+    card: "#FFFFFF",
+    elevated: "#FFFFFF",
+    border: "#E2EBE6",
+    borderStrong: "#C9D8D0",
+    divider: "#E8F0EB",
+    text: "#10251B",
+    textSecondary: "#3E5A4C",
+    textMuted: "#718078",
+    textFaint: "#9AA8A0",
     onAccent: "#FFFFFF",
-    primary: "#38BDF8",
-    primarySoft: "rgba(56, 189, 248, 0.12)",
-    primaryGlow: "rgba(56, 189, 248, 0.35)",
-    secondary: "#6366F1",
-    success: "#34D399",
-    successSoft: "rgba(52, 211, 153, 0.15)",
-    successText: "#6EE7B7",
-    warning: "#FBBF24",
-    warningSoft: "rgba(251, 191, 36, 0.15)",
-    danger: "#FB7185",
-    dangerSoft: "rgba(251, 113, 133, 0.15)",
-    dangerText: "#FDA4AF",
-    info: "#60A5FA",
+    primary: "#07834D",
+    primarySoft: "#E5F8EE",
+    primaryGlow: "rgba(7, 131, 77, 0.25)",
+    secondary: "#19CF7C",
+    success: "#16A34A",
+    successSoft: "#DCFCE7",
+    successText: "#15803D",
+    warning: "#F2A83B",
+    warningSoft: "#FEF3C7",
+    danger: "#DC2626",
+    dangerSoft: "#FEE2E2",
+    dangerText: "#B91C1C",
+    info: "#6DA9FF",
     ...darkOverlays,
-    track: "rgba(255, 255, 255, 0.10)",
-    input: "#1B2430",
-    switchOff: "rgba(255, 255, 255, 0.25)",
-    switchOn: "rgba(56, 189, 248, 0.4)",
-    folder: "#FBBF24"
+    track: "#E8EFEB",
+    input: "#FFFFFF",
+    switchOff: "#D8DFDB",
+    switchOn: "rgba(7, 131, 77, 0.35)",
+    folder: "#F2A83B"
+  }
+};
+
+/**
+ * Aurora — indigo/cyan light theme, matching the
+ * BitBites_Mobile_Aurora_Color_Variant design.
+ */
+const aurora: Theme = {
+  name: "aurora",
+  label: "Aurora",
+  description: "Indigo and cyan aurora — light surfaces with a deep violet hero.",
+  dark: false,
+  spacing,
+  radius,
+  typography,
+  gradient: { start: "#17144A", end: "#0EA5C9" },
+  colors: {
+    background: "#F5F5FF",
+    surface: "#ECECFA",
+    card: "#FFFFFF",
+    elevated: "#FFFFFF",
+    border: "#E5E5F2",
+    borderStrong: "#C9C8E0",
+    divider: "#ECECF6",
+    text: "#17172F",
+    textSecondary: "#3F3F63",
+    textMuted: "#74758F",
+    textFaint: "#9C9DB5",
+    onAccent: "#FFFFFF",
+    primary: "#5B5CF0",
+    primarySoft: "#ECEBFF",
+    primaryGlow: "rgba(91, 92, 240, 0.25)",
+    secondary: "#22D3EE",
+    success: "#16A34A",
+    successSoft: "#DCFCE7",
+    successText: "#15803D",
+    warning: "#FF9F68",
+    warningSoft: "#FFF0E8",
+    danger: "#E11D48",
+    dangerSoft: "#FFE4E6",
+    dangerText: "#BE123C",
+    info: "#6DA9FF",
+    ...darkOverlays,
+    track: "#E9E9F4",
+    input: "#FFFFFF",
+    switchOff: "#D8D8EA",
+    switchOn: "rgba(91, 92, 240, 0.35)",
+    folder: "#FF9F68"
   }
 };
 
@@ -468,6 +518,7 @@ const highContrast: Theme = {
 
 export const themes: Record<ThemeName, Theme> = {
   c1,
+  aurora,
   light,
   midnight,
   ocean,
@@ -478,6 +529,7 @@ export const themes: Record<ThemeName, Theme> = {
 /** Ordered theme list for pickers (Settings -> Appearance -> Theme). */
 export const themeList: Theme[] = [
   c1,
+  aurora,
   light,
   midnight,
   ocean,
