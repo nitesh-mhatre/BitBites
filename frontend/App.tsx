@@ -1497,6 +1497,54 @@ function isVideo(file: BackedUpFile) {
   return file.contentType.startsWith("video/");
 }
 
+// isDocument keeps the Documents section strictly document-focused: images,
+// videos and audio belong to Gallery and Music only.
+function isDocument(file: BackedUpFile) {
+  return (
+    !file.contentType.startsWith("image/") &&
+    !file.contentType.startsWith("video/") &&
+    !file.contentType.startsWith("audio/")
+  );
+}
+
+type DocFilter = "all" | "recent" | "favorites" | "backedup" | "pending";
+
+const DOC_FILTERS: { key: DocFilter; label: string }[] = [
+  { key: "all", label: "All" },
+  { key: "recent", label: "Recent" },
+  { key: "favorites", label: "Favorites" },
+  { key: "backedup", label: "Backed up" },
+  { key: "pending", label: "Pending" }
+];
+
+// documentKind buckets a file by extension so each row gets a recognizable
+// type icon + label (PDF, Spreadsheet, Slides, …) instead of a generic file.
+function documentKind(file: BackedUpFile): {
+  label: string;
+  icon: React.ComponentProps<typeof Ionicons>["name"];
+} {
+  const ext = file.name.toLowerCase().split(".").pop() ?? "";
+  if (["pdf"].includes(ext)) {
+    return { label: "PDF", icon: "document-text" };
+  }
+  if (["xls", "xlsx", "csv", "ods"].includes(ext)) {
+    return { label: "Spreadsheet", icon: "grid" };
+  }
+  if (["ppt", "pptx", "odp"].includes(ext)) {
+    return { label: "Slides", icon: "easel" };
+  }
+  if (["doc", "docx", "odt", "rtf"].includes(ext)) {
+    return { label: "Document", icon: "document" };
+  }
+  if (["txt", "md", "markdown"].includes(ext)) {
+    return { label: "Text", icon: "document-text-outline" };
+  }
+  if (["zip", "rar", "7z", "tar", "gz"].includes(ext)) {
+    return { label: "Archive", icon: "archive" };
+  }
+  return { label: "File", icon: "document" };
+}
+
 function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
   const { styles, theme } = useThemeStyles(createStyles);
   const [serverFiles, setServerFiles] = useState<BackedUpFile[]>([]);
@@ -3495,7 +3543,8 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
   const [folderName, setFolderName] = useState("");
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [docFilter, setDocFilter] = useState<DocFilter>("all");
+  const [importSheetOpen, setImportSheetOpen] = useState(false);
   const [downloadingId, setDownloadingId] = useState<number | null>(null);
   const [renameTarget, setRenameTarget] = useState<
     | { kind: "file"; file: BackedUpFile }
@@ -3525,23 +3574,92 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
   }, [token]);
 
   const currentFolderId = stack.length > 0 ? stack[stack.length - 1].id : null;
-  // Documents are everything that is neither a photo nor music, so the
-  // Documents tab never shows audio files.
-  const isDocument = (file: BackedUpFile) =>
-    !file.contentType.startsWith("image/") && !file.contentType.startsWith("audio/");
   const query = searchQuery.trim().toLowerCase();
-  // Search + the Favorites filter apply to the current folder and to recents.
-  const matchesDocument = (file: BackedUpFile) =>
-    (query === "" || `${file.name} ${file.title ?? ""}`.toLowerCase().includes(query)) &&
-    (!favoritesOnly || file.favorite);
+  // Search + status filters apply to the current folder and to recents.
+  const matchesDocument = (file: BackedUpFile) => {
+    if (query !== "" && !`${file.name} ${file.title ?? ""}`.toLowerCase().includes(query)) {
+      return false;
+    }
+    if (docFilter === "favorites" && !file.favorite) {
+      return false;
+    }
+    if (docFilter === "pending") {
+      // Server documents are already backed up.
+      return false;
+    }
+    return true;
+  };
   // listFiles is newest-first, so the most recent documents come straight off the top.
-  const recentDocuments = files.filter((file) => isDocument(file) && matchesDocument(file)).slice(0, 10);
+  const allDocuments = files.filter(isDocument);
+  const docCount = allDocuments.length;
+  const folderCount = folders.length;
+  const recentDocuments = allDocuments.filter(matchesDocument).slice(0, 10);
   const childFolders = folders.filter(
     (folder) => (folder.parentId ?? null) === currentFolderId
   );
-  const folderDocuments = files.filter(
-    (file) => isDocument(file) && (file.folderId ?? null) === currentFolderId && matchesDocument(file)
+  const folderDocuments = allDocuments.filter(
+    (file) => (file.folderId ?? null) === currentFolderId && matchesDocument(file)
   );
+
+  // folderStats summarizes a folder's direct documents for its subtitle.
+  function folderStats(folderId: number) {
+    const docs = allDocuments.filter((file) => (file.folderId ?? null) === folderId);
+    const bytes = docs.reduce((sum, file) => sum + file.size, 0);
+    return { count: docs.length, bytes };
+  }
+
+  function showFolderMenu(folder: Folder) {
+    Alert.alert(folder.name, undefined, [
+      { text: "Rename", onPress: () => startRename({ kind: "folder", folder }) },
+      { text: "Delete", style: "destructive", onPress: () => confirmDeleteFolder(folder) },
+      { text: "Cancel", style: "cancel" }
+    ]);
+  }
+
+  function showDocumentMenu(file: BackedUpFile) {
+    Alert.alert(file.name, undefined, [
+      { text: "Open", onPress: () => openDocument(file) },
+      {
+        text: file.favorite ? "Remove favorite" : "Favorite",
+        onPress: () => toggleFavorite(file)
+      },
+      { text: "Rename", onPress: () => startRename({ kind: "file", file }) },
+      { text: "Download", onPress: () => downloadDocument(file) },
+      { text: "Delete", style: "destructive", onPress: () => confirmDeleteDocument(file) },
+      { text: "Cancel", style: "cancel" }
+    ]);
+  }
+
+  function renderFolderRow(folder: Folder) {
+    const stats = folderStats(folder.id);
+    return (
+      <View key={folder.id} style={styles.docRowCompact}>
+        <Pressable
+          onPress={() => enterFolder(folder)}
+          style={({ pressed }) => [styles.docMain, pressed && styles.pressed]}
+        >
+          <View style={styles.docTypeIcon}>
+            <Ionicons name="folder" color={theme.colors.folder} size={18} />
+          </View>
+          <View style={styles.userInfo}>
+            <Text numberOfLines={1} style={styles.userName}>
+              {folder.name}
+            </Text>
+            <Text style={styles.userRole}>
+              {stats.count} {stats.count === 1 ? "document" : "documents"} ·{" "}
+              {formatBytes(stats.bytes)}
+            </Text>
+          </View>
+          <Pressable
+            onPress={() => showFolderMenu(folder)}
+            style={({ pressed }) => [styles.moreButton, pressed && styles.pressed]}
+          >
+            <Ionicons name="ellipsis-horizontal" color={theme.colors.textMuted} size={18} />
+          </Pressable>
+        </Pressable>
+      </View>
+    );
+  }
 
   function enterFolder(folder: Folder) {
     setStack((prev) => [...prev, { id: folder.id, name: folder.name }]);
@@ -3764,67 +3882,35 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
   }
 
   function renderDocumentRow(file: BackedUpFile) {
+    const kind = documentKind(file);
     return (
-      <View key={file.id} style={styles.docRow}>
+      <View key={file.id} style={styles.docRowCompact}>
         <Pressable
           onPress={() => openDocument(file)}
           style={({ pressed }) => [styles.docMain, pressed && styles.pressed]}
         >
-          <Ionicons name="document-text" color={theme.colors.primary} size={20} />
+          <View style={styles.docTypeIcon}>
+            <Ionicons name={kind.icon} color={theme.colors.primary} size={18} />
+          </View>
           <View style={styles.userInfo}>
-            <Text numberOfLines={1} style={styles.userName}>{file.name}</Text>
+            <Text numberOfLines={1} style={styles.userName}>
+              {file.name}
+            </Text>
             <Text style={styles.userRole}>
-              {new Date(file.createdAt).toLocaleDateString()} · {formatBytes(file.size)}
+              {kind.label} · {formatBytes(file.size)}
+            </Text>
+            <Text style={styles.docStatusLine}>
+              {file.favorite ? "★ " : ""}✓ Backed up ·{" "}
+              {new Date(file.createdAt).toLocaleDateString()}
             </Text>
           </View>
           <Pressable
-            onPress={() => toggleFavorite(file)}
-            style={({ pressed }) => [styles.rowIconButton, pressed && styles.pressed]}
+            onPress={() => showDocumentMenu(file)}
+            style={({ pressed }) => [styles.moreButton, pressed && styles.pressed]}
           >
-            <Ionicons
-              color={file.favorite ? theme.colors.warning : theme.colors.textFaint}
-              name={file.favorite ? "star" : "star-outline"}
-              size={18}
-            />
+            <Ionicons name="ellipsis-horizontal" color={theme.colors.textMuted} size={18} />
           </Pressable>
         </Pressable>
-        <View style={styles.docActions}>
-          <Pressable
-            disabled={openingId === file.id}
-            onPress={() => openDocument(file)}
-            style={({ pressed }) => [styles.editButton, pressed && styles.pressed]}
-          >
-            {openingId === file.id ? (
-              <ActivityIndicator color={theme.colors.primary} size="small" />
-            ) : (
-              <Text style={styles.editText}>Open</Text>
-            )}
-          </Pressable>
-          <Pressable
-            onPress={() => startRename({ kind: "file", file })}
-            style={({ pressed }) => [styles.iconTextButton, pressed && styles.pressed]}
-          >
-            <Text style={styles.editText}>Rename</Text>
-          </Pressable>
-          <Pressable
-            disabled={downloadingId === file.id}
-            onPress={() => downloadDocument(file)}
-            style={({ pressed }) => [styles.iconTextButton, pressed && styles.pressed]}
-          >
-            {downloadingId === file.id ? (
-              <ActivityIndicator color={theme.colors.primary} size="small" />
-            ) : (
-              <Ionicons name="download-outline" color={theme.colors.primary} size={18} />
-            )}
-          </Pressable>
-          <Pressable
-            disabled={deletingId === file.id}
-            onPress={() => confirmDeleteDocument(file)}
-            style={({ pressed }) => [styles.deleteButton, pressed && styles.pressed]}
-          >
-            <Text style={styles.deleteText}>Delete</Text>
-          </Pressable>
-        </View>
       </View>
     );
   }
@@ -3851,12 +3937,15 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
         <View style={styles.galleryHeader}>
           <View>
             <Text style={styles.adminTitle}>Documents</Text>
-            <Text style={styles.gallerySubtitle}>Signed in as {user.username}</Text>
+            <Text style={styles.gallerySubtitle}>
+              {docCount} {docCount === 1 ? "document" : "documents"} · {folderCount}{" "}
+              {folderCount === 1 ? "folder" : "folders"}
+            </Text>
           </View>
           <View style={styles.headerActions}>
             <Pressable
               disabled={uploading}
-              onPress={addDocuments}
+              onPress={() => setImportSheetOpen(true)}
               style={({ pressed }) => [
                 styles.primaryButton,
                 styles.smallButton,
@@ -3865,18 +3954,7 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
                 uploading && styles.disabled
               ]}
             >
-              <Text style={styles.primaryText}>{uploading ? "Uploading..." : "Add"}</Text>
-            </Pressable>
-            <Pressable
-              onPress={() => setFolderModal(true)}
-              style={({ pressed }) => [
-                styles.secondaryButton,
-                styles.smallButton,
-                styles.headerButton,
-                pressed && styles.pressed
-              ]}
-            >
-              <Text style={styles.secondaryText}>New Folder</Text>
+              <Text style={styles.primaryText}>{uploading ? "Uploading..." : "Import"}</Text>
             </Pressable>
           </View>
         </View>
@@ -3899,98 +3977,85 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
               </Pressable>
             ) : null}
           </View>
-          <View style={styles.filterChips}>
-            <Pressable
-              onPress={() => setFavoritesOnly(false)}
-              style={[styles.filterChip, !favoritesOnly && styles.filterChipActive]}
-            >
-              <Text style={[styles.filterChipText, !favoritesOnly && styles.filterChipTextActive]}>
-                All
-              </Text>
-            </Pressable>
-            <Pressable
-              onPress={() => setFavoritesOnly(true)}
-              style={[styles.filterChip, favoritesOnly && styles.filterChipActive]}
-            >
-              <Ionicons
-                color={favoritesOnly ? theme.colors.primary : theme.colors.textMuted}
-                name="star"
-                size={12}
-              />
-              <Text style={[styles.filterChipText, favoritesOnly && styles.filterChipTextActive]}>
-                Favorites
-              </Text>
-            </Pressable>
-          </View>
-        </View>
-
-        <View style={styles.statusPanel}>
-          <Text style={styles.panelTitle}>
-            Folders · {stack.length > 0 ? stack[stack.length - 1].name : "Root"}
-          </Text>
-          <View style={styles.breadcrumbRow}>
-            <Pressable onPress={() => setStack([])}>
-              <Text style={styles.breadcrumbLink}>Root</Text>
-            </Pressable>
-            {stack.map((item, index) => (
-              <Pressable key={item.id} onPress={() => setStack(stack.slice(0, index + 1))}>
-                <Text style={styles.breadcrumbLink}> / {item.name}</Text>
+          <ScrollView
+            contentContainerStyle={styles.filterChips}
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={styles.filterScroll}
+          >
+            {DOC_FILTERS.map((item) => (
+              <Pressable
+                key={item.key}
+                onPress={() => setDocFilter(item.key)}
+                style={[styles.filterChip, docFilter === item.key && styles.filterChipActive]}
+              >
+                <Text
+                  style={[
+                    styles.filterChipText,
+                    docFilter === item.key && styles.filterChipTextActive
+                  ]}
+                >
+                  {item.label}
+                </Text>
               </Pressable>
             ))}
-          </View>
-          {loading ? (
-            <ActivityIndicator color={theme.colors.primary} style={styles.userLoading} />
-          ) : childFolders.length === 0 && folderDocuments.length === 0 ? (
-            <Text style={styles.panelBody}>
-              This folder is empty. Use “New Folder” to organize, or “Add” to back up a document
-              here.
-            </Text>
-          ) : (
-            <>
-              {childFolders.map((folder) => (
-                <View key={folder.id} style={styles.docRow}>
-                  <Pressable
-                    onPress={() => enterFolder(folder)}
-                    style={({ pressed }) => [styles.docMain, pressed && styles.pressed]}
-                  >
-                    <Ionicons name="folder" color={theme.colors.folder} size={22} />
-                    <View style={styles.userInfo}>
-                      <Text numberOfLines={1} style={styles.userName}>{folder.name}</Text>
-                      <Text style={styles.userRole}>Folder</Text>
-                    </View>
-                  </Pressable>
-                  <Pressable
-                    onPress={() => startRename({ kind: "folder", folder })}
-                    style={({ pressed }) => [styles.iconTextButton, pressed && styles.pressed]}
-                  >
-                    <Text style={styles.editText}>Rename</Text>
-                  </Pressable>
-                  <Pressable
-                    disabled={deletingId === folder.id}
-                    onPress={() => confirmDeleteFolder(folder)}
-                    style={({ pressed }) => [styles.deleteButton, pressed && styles.pressed]}
-                  >
-                    <Text style={styles.deleteText}>Delete</Text>
-                  </Pressable>
-                </View>
-              ))}
-              {folderDocuments.map((file) => renderDocumentRow(file))}
-            </>
-          )}
+          </ScrollView>
         </View>
 
-        <View style={styles.statusPanel}>
-          <Text style={styles.panelTitle}>Recent documents</Text>
-          {loading ? (
-            <ActivityIndicator color={theme.colors.primary} style={styles.userLoading} />
-          ) : recentDocuments.length === 0 ? (
-            <Text style={styles.panelBody}>
-              No documents backed up yet. Tap “Add” to back up a file from this device.
+        {stack.length > 0 ? (
+          <Pressable
+            onPress={() => setStack([])}
+            style={({ pressed }) => [styles.breadcrumbBack, pressed && styles.pressed]}
+          >
+            <Ionicons name="arrow-back" color={theme.colors.primary} size={16} />
+            <Text numberOfLines={1} style={styles.breadcrumbBackText}>
+              Root{stack.map((item) => ` / ${item.name}`).join("")}
             </Text>
-          ) : (
-            recentDocuments.map((file) => renderDocumentRow(file))
-          )}
+          </Pressable>
+        ) : null}
+
+        <View style={styles.timelineHeader}>
+          <Text style={styles.timelineTitle}>
+            FOLDERS{stack.length > 0 ? ` · ${stack[stack.length - 1].name.toUpperCase()}` : ""}
+          </Text>
+          <Text style={styles.timelineCount}>
+            {childFolders.length + folderDocuments.length} items
+          </Text>
         </View>
+        {loading ? (
+          <ActivityIndicator color={theme.colors.primary} style={styles.userLoading} />
+        ) : childFolders.length === 0 && folderDocuments.length === 0 ? (
+          <View style={styles.statusPanel}>
+            <Text style={styles.panelTitle}>This folder is empty</Text>
+            <Text style={styles.panelBody}>
+              Use Import to back up documents here, or create a folder to organize them.
+            </Text>
+          </View>
+        ) : (
+          <View style={styles.docList}>
+            {childFolders.map((folder) => renderFolderRow(folder))}
+            {folderDocuments.map((file) => renderDocumentRow(file))}
+          </View>
+        )}
+
+        <View style={styles.timelineHeader}>
+          <Text style={styles.timelineTitle}>RECENT</Text>
+          <Text style={styles.timelineCount}>{recentDocuments.length} documents</Text>
+        </View>
+        {loading ? (
+          <ActivityIndicator color={theme.colors.primary} style={styles.userLoading} />
+        ) : recentDocuments.length === 0 ? (
+          <View style={styles.statusPanel}>
+            <Text style={styles.panelTitle}>No documents yet</Text>
+            <Text style={styles.panelBody}>
+              No documents backed up yet. Tap Import to back up files from this device.
+            </Text>
+          </View>
+        ) : (
+          <View style={styles.docList}>
+            {recentDocuments.map((file) => renderDocumentRow(file))}
+          </View>
+        )}
       </ScrollView>
 
       <Modal
@@ -4047,6 +4112,47 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
             </View>
           </View>
         </KeyboardAvoidingView>
+      </Modal>
+
+      <Modal
+        animationType="fade"
+        onRequestClose={() => setImportSheetOpen(false)}
+        transparent
+        visible={importSheetOpen}
+      >
+        <View style={styles.sheetOverlay}>
+          <Pressable onPress={() => setImportSheetOpen(false)} style={StyleSheet.absoluteFill} />
+          <View style={styles.fabSheet}>
+            <View style={styles.sheetHandle} />
+            <Text style={styles.fabSheetTitle}>Import</Text>
+            <Pressable
+              onPress={() => {
+                setImportSheetOpen(false);
+                addDocuments();
+              }}
+              style={({ pressed }) => [styles.fabSheetAction, pressed && styles.pressed]}
+            >
+              <View style={styles.fabSheetIcon}>
+                <Ionicons name="document-attach" color={theme.colors.primary} size={18} />
+              </View>
+              <Text style={styles.fabSheetActionText}>
+                Import documents{currentFolderId !== null ? " here" : ""}
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => {
+                setImportSheetOpen(false);
+                setFolderModal(true);
+              }}
+              style={({ pressed }) => [styles.fabSheetAction, pressed && styles.pressed]}
+            >
+              <View style={styles.fabSheetIcon}>
+                <Ionicons name="create" color={theme.colors.primary} size={18} />
+              </View>
+              <Text style={styles.fabSheetActionText}>Create folder</Text>
+            </Pressable>
+          </View>
+        </View>
       </Modal>
 
       <Modal
@@ -6346,6 +6452,55 @@ const createStyles = (theme: Theme) => {
     alignItems: "center",
     flexDirection: "row",
     gap: 8
+  },
+  docList: {
+    backgroundColor: theme.colors.card,
+    borderColor: theme.colors.border,
+    borderRadius: theme.radius.lg,
+    borderWidth: 1,
+    elevation: 1,
+    overflow: "hidden",
+    paddingHorizontal: 13
+  },
+  docRowCompact: {
+    alignItems: "center",
+    borderBottomColor: theme.colors.divider,
+    borderBottomWidth: 1,
+    flexDirection: "row",
+    paddingVertical: 11
+  },
+  docTypeIcon: {
+    alignItems: "center",
+    backgroundColor: theme.colors.primarySoft,
+    borderRadius: 11,
+    height: 38,
+    justifyContent: "center",
+    width: 38
+  },
+  docStatusLine: {
+    color: theme.colors.successText,
+    fontSize: 11,
+    marginTop: 2
+  },
+  moreButton: {
+    alignItems: "center",
+    borderRadius: 8,
+    height: 34,
+    justifyContent: "center",
+    width: 34
+  },
+  breadcrumbBack: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 6,
+    marginBottom: 4,
+    marginTop: 10
+  },
+  breadcrumbBackText: {
+    color: theme.colors.primary,
+    flex: 1,
+    fontSize: 13,
+    fontWeight: "700"
   },
   rowIconButton: {
     padding: 4

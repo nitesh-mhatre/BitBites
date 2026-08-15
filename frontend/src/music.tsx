@@ -166,12 +166,19 @@ function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value));
 }
 
+type SongFilter = "all" | "favorites" | "recent";
+
+function isRecentlyAdded(file: BackedUpFile) {
+  const age = Date.now() - new Date(file.createdAt).getTime();
+  return age <= 7 * 24 * 60 * 60 * 1000;
+}
+
 // TrackArtwork renders embedded cover art when the server extracted it, and
 // falls back to the placeholder note icon for untagged tracks.
 function TrackArtwork({
   file,
   token,
-  size = 160
+  size = 140
 }: {
   file?: BackedUpFile;
   token: string;
@@ -1418,6 +1425,16 @@ function PlaylistsCard({
   reordering: boolean;
 }) {
   const { styles, theme } = useThemeStyles(createStyles);
+
+  function showPlaylistMenu(playlist: Playlist) {
+    Alert.alert(playlist.name, undefined, [
+      { text: "Open", onPress: () => onOpen(playlist) },
+      { text: "Rename", onPress: () => onRenamePress(playlist) },
+      { text: "Delete", style: "destructive", onPress: () => onDelete(playlist) },
+      { text: "Cancel", style: "cancel" }
+    ]);
+  }
+
   if (open) {
     // The built-in "All songs" view mirrors every audio file automatically,
     // so it has no add/remove actions — those only apply to saved playlists.
@@ -1555,7 +1572,7 @@ function PlaylistsCard({
           onPress={onCreatePress}
           style={({ pressed }) => [styles.primaryButton, styles.smallButton, pressed && styles.pressed]}
         >
-          <Text style={styles.primaryText}>New</Text>
+          <Text style={styles.primaryText}>＋ New</Text>
         </Pressable>
       </View>
 
@@ -1577,40 +1594,52 @@ function PlaylistsCard({
       </Pressable>
 
       {playlists.length === 0 ? (
-        <View style={styles.statusPanel}>
-          <Text style={styles.panelTitle}>No playlists yet</Text>
-          <Text style={styles.panelBody}>
-            Create a playlist to group your songs, then add music from the Files card.
+        <View style={styles.playlistsEmpty}>
+          <Ionicons name="musical-notes" color={theme.colors.textFaint} size={40} />
+          <Text style={styles.playlistsEmptyTitle}>No playlists yet</Text>
+          <Text style={styles.playlistsEmptyBody}>
+            Create your first playlist to organize your music.
           </Text>
+          <Pressable
+            onPress={onCreatePress}
+            style={({ pressed }) => [
+              styles.primaryButton,
+              styles.smallButton,
+              pressed && styles.pressed
+            ]}
+          >
+            <Text style={styles.primaryText}>Create playlist</Text>
+          </Pressable>
         </View>
       ) : (
-        playlists.map((playlist) => (
-          <View key={playlist.id} style={styles.trackRow}>
-            <Pressable
-              onPress={() => onOpen(playlist)}
-              style={({ pressed }) => [styles.userInfo, pressed && styles.pressed]}
-            >
-              <Text numberOfLines={1} style={styles.trackName}>
-                {playlist.name}
-              </Text>
-              <Text style={styles.trackMeta}>
-                {playlist.trackCount} {playlist.trackCount === 1 ? "track" : "tracks"}
-              </Text>
-            </Pressable>
-            <Pressable
-              onPress={() => onRenamePress(playlist)}
-              style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
-            >
-              <Ionicons color={theme.colors.textFaint} name="pencil" size={20} />
-            </Pressable>
-            <Pressable
-              onPress={() => onDelete(playlist)}
-              style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
-            >
-              <Ionicons color={theme.colors.danger} name="trash-outline" size={20} />
-            </Pressable>
-          </View>
-        ))
+        <>
+          <Text style={styles.playlistsSectionLabel}>YOUR PLAYLISTS</Text>
+          {playlists.map((playlist) => (
+            <View key={playlist.id} style={styles.trackRow}>
+              <View style={styles.playlistIcon}>
+                <Ionicons name="headset" color={theme.colors.primary} size={18} />
+              </View>
+              <Pressable
+                onPress={() => onOpen(playlist)}
+                style={({ pressed }) => [styles.userInfo, pressed && styles.pressed]}
+              >
+                <Text numberOfLines={1} style={styles.trackName}>
+                  {playlist.name}
+                </Text>
+                <Text style={styles.trackMeta}>
+                  {playlist.trackCount} {playlist.trackCount === 1 ? "track" : "tracks"}
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => showPlaylistMenu(playlist)}
+                style={({ pressed }) => [styles.moreButton, pressed && styles.pressed]}
+              >
+                <Ionicons name="ellipsis-horizontal" color={theme.colors.textMuted} size={18} />
+              </Pressable>
+              <Ionicons color={theme.colors.textFaint} name="chevron-forward" size={16} />
+            </View>
+          ))}
+        </>
       )}
       <Text style={styles.cardMeta}>Tap a playlist to open it and play its tracks.</Text>
     </ScrollView>
@@ -1646,7 +1675,7 @@ function FilesCard({
 }) {
   const { styles, theme } = useThemeStyles(createStyles);
   const [searchQuery, setSearchQuery] = useState("");
-  const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [songFilter, setSongFilter] = useState<SongFilter>("all");
   const query = searchQuery.trim().toLowerCase();
   const visibleFiles = files.filter(
     (file) =>
@@ -1654,8 +1683,25 @@ function FilesCard({
         `${file.name} ${file.title ?? ""} ${file.artist ?? ""} ${file.album ?? ""}`
           .toLowerCase()
           .includes(query)) &&
-      (!favoritesOnly || file.favorite)
+      (songFilter !== "favorites" || file.favorite) &&
+      (songFilter !== "recent" || isRecentlyAdded(file))
   );
+
+  function showFileMenu(file: BackedUpFile, index: number) {
+    Alert.alert(displayTitle(file), undefined, [
+      { text: "Play", onPress: () => onPlayFile(index) },
+      { text: "Add to playlist", onPress: () => onAddToPlaylistPress(file) },
+      {
+        text: file.favorite ? "Remove favorite" : "Favorite",
+        onPress: () => onToggleFavorite(file)
+      },
+      { text: "Rename", onPress: () => onRename(file) },
+      { text: "Share", onPress: () => onShare(file) },
+      { text: "Download", onPress: () => onDownload(file) },
+      { text: "Delete", style: "destructive", onPress: () => onDelete(file) },
+      { text: "Cancel", style: "cancel" }
+    ]);
+  }
 
   return (
     <ScrollView
@@ -1675,7 +1721,7 @@ function FilesCard({
             pressed && styles.pressed
           ]}
         >
-          <Text style={styles.primaryText}>{uploading ? "Uploading…" : "Upload"}</Text>
+          <Text style={styles.primaryText}>{uploading ? "Importing…" : "Import"}</Text>
         </Pressable>
       </View>
 
@@ -1697,29 +1743,40 @@ function FilesCard({
             </Pressable>
           ) : null}
         </View>
-        <View style={styles.filterChips}>
-          <Pressable
-            onPress={() => setFavoritesOnly(false)}
-            style={[styles.filterChip, !favoritesOnly && styles.filterChipActive]}
-          >
-            <Text style={[styles.filterChipText, !favoritesOnly && styles.filterChipTextActive]}>
-              All
-            </Text>
-          </Pressable>
-          <Pressable
-            onPress={() => setFavoritesOnly(true)}
-            style={[styles.filterChip, favoritesOnly && styles.filterChipActive]}
-          >
-            <Ionicons
-              color={favoritesOnly ? theme.colors.primary : theme.colors.textMuted}
-              name="star"
-              size={12}
-            />
-            <Text style={[styles.filterChipText, favoritesOnly && styles.filterChipTextActive]}>
-              Favorites
-            </Text>
-          </Pressable>
-        </View>
+        <ScrollView
+          contentContainerStyle={styles.filterChips}
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={styles.filterScroll}
+        >
+          {[
+            { key: "all" as const, label: "All" },
+            { key: "favorites" as const, label: "Favorites" },
+            { key: "recent" as const, label: "Recently added" }
+          ].map((item) => (
+            <Pressable
+              key={item.key}
+              onPress={() => setSongFilter(item.key)}
+              style={[styles.filterChip, songFilter === item.key && styles.filterChipActive]}
+            >
+              {item.key === "favorites" ? (
+                <Ionicons
+                  color={songFilter === item.key ? theme.colors.primary : theme.colors.textMuted}
+                  name="star"
+                  size={12}
+                />
+              ) : null}
+              <Text
+                style={[
+                  styles.filterChipText,
+                  songFilter === item.key && styles.filterChipTextActive
+                ]}
+              >
+                {item.label}
+              </Text>
+            </Pressable>
+          ))}
+        </ScrollView>
       </View>
 
       {visibleFiles.length === 0 ? (
@@ -1729,7 +1786,7 @@ function FilesCard({
           </Text>
           <Text style={styles.panelBody}>
             {files.length === 0
-              ? "Tap “Upload” to back up songs from this device. They will stream from the server so they stay safe even if the phone is lost."
+              ? "Tap “Import” to back up songs from this device. They will stream from the server so they stay safe even if the phone is lost."
               : "No songs match this search or filter."}
           </Text>
         </View>
@@ -1755,49 +1812,22 @@ function FilesCard({
               </Text>
               <Text numberOfLines={1} style={styles.trackMeta}>
                 {trackMetaLine(file) ? `${trackMetaLine(file)} · ` : ""}
-                {formatBytes(file.size)}
-                {formatDate(file.createdAt) ? ` · ${formatDate(file.createdAt)}` : ""}
+                {file.durationSeconds
+                  ? formatDuration(file.durationSeconds)
+                  : formatBytes(file.size)}
               </Text>
+              <View style={styles.trackStatusRow}>
+                <Ionicons name="checkmark-circle" color={theme.colors.success} size={11} />
+                <Text style={styles.trackStatusText}>
+                  Backed up · {formatDate(file.createdAt) || "Recently"}
+                </Text>
+              </View>
             </Pressable>
             <Pressable
-              onPress={() => onToggleFavorite(file)}
-              style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
+              onPress={() => showFileMenu(file, index)}
+              style={({ pressed }) => [styles.moreButton, pressed && styles.pressed]}
             >
-              <Ionicons
-                color={file.favorite ? theme.colors.warning : theme.colors.textFaint}
-                name={file.favorite ? "star" : "star-outline"}
-                size={18}
-              />
-            </Pressable>
-            <Pressable
-              onPress={() => onRename(file)}
-              style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
-            >
-              <Ionicons color={theme.colors.textFaint} name="pencil" size={18} />
-            </Pressable>
-            <Pressable
-              onPress={() => onShare(file)}
-              style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
-            >
-              <Ionicons color={theme.colors.textFaint} name="share-outline" size={18} />
-            </Pressable>
-            <Pressable
-              onPress={() => onDownload(file)}
-              style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
-            >
-              <Ionicons color={theme.colors.textFaint} name="download-outline" size={18} />
-            </Pressable>
-            <Pressable
-              onPress={() => onAddToPlaylistPress(file)}
-              style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
-            >
-              <Ionicons color={theme.colors.textFaint} name="list" size={20} />
-            </Pressable>
-            <Pressable
-              onPress={() => onDelete(file)}
-              style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
-            >
-              <Ionicons color={theme.colors.danger} name="trash-outline" size={18} />
+              <Ionicons name="ellipsis-horizontal" color={theme.colors.textMuted} size={18} />
             </Pressable>
           </View>
         ))
@@ -2042,6 +2072,56 @@ const createStyles = (theme: Theme) => {
     color: theme.colors.textMuted,
     marginTop: 2
   },
+  trackStatusRow: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 4,
+    marginTop: 3
+  },
+  trackStatusText: {
+    fontSize: 11,
+    color: theme.colors.successText,
+    fontWeight: "600"
+  },
+  moreButton: {
+    alignItems: "center",
+    height: 34,
+    justifyContent: "center",
+    width: 34
+  },
+  playlistIcon: {
+    alignItems: "center",
+    backgroundColor: theme.colors.primarySoft,
+    borderRadius: 11,
+    height: 38,
+    justifyContent: "center",
+    width: 38
+  },
+  playlistsSectionLabel: {
+    fontSize: 11,
+    fontWeight: "900",
+    letterSpacing: 0.8,
+    color: theme.colors.textSecondary,
+    marginTop: 14,
+    marginBottom: 4
+  },
+  playlistsEmpty: {
+    alignItems: "center",
+    gap: 6,
+    paddingVertical: 36
+  },
+  playlistsEmptyTitle: {
+    fontSize: 16,
+    fontWeight: "800",
+    color: theme.colors.text,
+    marginTop: 6
+  },
+  playlistsEmptyBody: {
+    fontSize: 13,
+    color: theme.colors.textMuted,
+    textAlign: "center",
+    marginBottom: 10
+  },
   position: {
     width: 24,
     fontSize: 13,
@@ -2152,6 +2232,10 @@ const createStyles = (theme: Theme) => {
   filterChips: {
     flexDirection: "row",
     gap: 8
+  },
+  filterScroll: {
+    flexGrow: 0,
+    marginBottom: 8
   },
   filterChip: {
     alignItems: "center",
