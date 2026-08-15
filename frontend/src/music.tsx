@@ -45,6 +45,7 @@ import {
   setFavorite,
   uploadFile
 } from "./api";
+import { Theme, useThemeStyles } from "./theme";
 
 type RepeatMode = "off" | "all" | "one";
 
@@ -52,11 +53,6 @@ type PlaylistModalState =
   | { mode: "create" }
   | { mode: "rename"; playlist: Playlist }
   | null;
-
-const ACCENT = "#0f766e";
-const MUTED = "#64748b";
-const FAINT = "#94a3b8";
-const BORDER = "#d9e2dc";
 
 function isAudio(file: BackedUpFile) {
   return file.contentType.startsWith("audio/");
@@ -180,6 +176,7 @@ function TrackArtwork({
   token: string;
   size?: number;
 }) {
+  const { styles, theme } = useThemeStyles(createStyles);
   const radius = size * 0.125;
   return (
     <View style={[styles.artwork, { width: size, height: size, borderRadius: radius }]}>
@@ -190,7 +187,7 @@ function TrackArtwork({
           style={{ width: size, height: size, borderRadius: radius }}
         />
       ) : (
-        <Ionicons color="#ffffff" name="musical-notes" size={size * 0.4} />
+        <Ionicons color={theme.colors.onAccent} name="musical-notes" size={size * 0.4} />
       )}
     </View>
   );
@@ -211,6 +208,7 @@ function Slider({
   onSliding?: (value: number) => void;
   onSeek: (value: number) => void;
 }) {
+  const { styles } = useThemeStyles(createStyles);
   const [trackWidth, setTrackWidth] = useState(0);
   const [drag, setDrag] = useState<number | null>(null);
   const dragValueRef = useRef<number | null>(null);
@@ -270,6 +268,7 @@ function Slider({
 }
 
 export function MusicScreen({ user, token }: { user: AuthUser; token: string }) {
+  const { styles, theme } = useThemeStyles(createStyles);
   const { width } = useWindowDimensions();
 
   // Server data.
@@ -817,7 +816,7 @@ export function MusicScreen({ user, token }: { user: AuthUser; token: string }) 
   if (loading) {
     return (
       <View style={styles.center}>
-        <ActivityIndicator color={ACCENT} size="large" />
+        <ActivityIndicator color={theme.colors.primary} size="large" />
       </View>
     );
   }
@@ -875,7 +874,7 @@ export function MusicScreen({ user, token }: { user: AuthUser; token: string }) 
             queue={queue}
             queueTitle={queueTitle}
             refreshControl={
-              <RefreshControl onRefresh={handleRefresh} refreshing={refreshing} tintColor={ACCENT} />
+              <RefreshControl onRefresh={handleRefresh} refreshing={refreshing} tintColor={theme.colors.primary} />
             }
             repeatMode={repeatMode}
             shuffle={shuffle}
@@ -903,7 +902,7 @@ export function MusicScreen({ user, token }: { user: AuthUser; token: string }) 
             playlists={playlists}
             reordering={reordering}
             refreshControl={
-              <RefreshControl onRefresh={handleRefresh} refreshing={refreshing} tintColor={ACCENT} />
+              <RefreshControl onRefresh={handleRefresh} refreshing={refreshing} tintColor={theme.colors.primary} />
             }
           />
         </View>
@@ -920,7 +919,7 @@ export function MusicScreen({ user, token }: { user: AuthUser; token: string }) 
             onToggleFavorite={toggleFavorite}
             onUpload={addMusic}
             refreshControl={
-              <RefreshControl onRefresh={handleRefresh} refreshing={refreshing} tintColor={ACCENT} />
+              <RefreshControl onRefresh={handleRefresh} refreshing={refreshing} tintColor={theme.colors.primary} />
             }
             uploading={uploading}
           />
@@ -947,7 +946,7 @@ export function MusicScreen({ user, token }: { user: AuthUser; token: string }) 
               onChangeText={setPlaylistName}
               onSubmitEditing={savePlaylist}
               placeholder="Playlist name"
-              placeholderTextColor={FAINT}
+              placeholderTextColor={theme.colors.textFaint}
               returnKeyType="done"
               style={styles.input}
               value={playlistName}
@@ -1004,7 +1003,7 @@ export function MusicScreen({ user, token }: { user: AuthUser; token: string }) 
                       onPress={() => addTrackToOpenPlaylist(file)}
                       style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
                     >
-                      <Ionicons name="add-circle" color={ACCENT} size={26} />
+                      <Ionicons name="add-circle" color={theme.colors.primary} size={26} />
                     </Pressable>
                   </View>
                 ))
@@ -1055,7 +1054,7 @@ export function MusicScreen({ user, token }: { user: AuthUser; token: string }) 
                       onPress={() => addFileToPlaylist(playlist)}
                       style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
                     >
-                      <Ionicons name="add-circle" color={ACCENT} size={26} />
+                      <Ionicons name="add-circle" color={theme.colors.primary} size={26} />
                     </Pressable>
                   </View>
                 ))
@@ -1095,7 +1094,7 @@ export function MusicScreen({ user, token }: { user: AuthUser; token: string }) 
               onChangeText={setRenameName}
               onSubmitEditing={saveRename}
               placeholder="New file name"
-              placeholderTextColor={FAINT}
+              placeholderTextColor={theme.colors.textFaint}
               returnKeyType="done"
               style={styles.input}
               value={renameName}
@@ -1171,6 +1170,7 @@ function PlayerCard({
   token: string;
   volume: number;
 }) {
+  const { styles, theme } = useThemeStyles(createStyles);
   const track = currentIndex !== null && queue[currentIndex] ? queue[currentIndex] : undefined;
   const position = isFinite(currentTime) && currentTime > 0 ? currentTime : 0;
   const total = isFinite(duration) && duration > 0 ? duration : 0;
@@ -1211,7 +1211,7 @@ function PlayerCard({
         >
           <View>
             <Ionicons
-              color={repeatMode === "off" ? FAINT : ACCENT}
+              color={repeatMode === "off" ? theme.colors.textFaint : theme.colors.primary}
               name={repeatMode === "off" ? "repeat-outline" : "repeat"}
               size={22}
             />
@@ -1225,7 +1225,7 @@ function PlayerCard({
           onPress={onPrevious}
           style={({ pressed }) => [styles.controlButton, pressed && styles.pressed]}
         >
-          <Ionicons color={ACCENT} name="play-skip-back" size={30} />
+          <Ionicons color={theme.colors.primary} name="play-skip-back" size={30} />
         </Pressable>
 
         <Pressable
@@ -1238,9 +1238,9 @@ function PlayerCard({
           ]}
         >
           {isBuffering && playing ? (
-            <ActivityIndicator color="#ffffff" size="small" />
+            <ActivityIndicator color={theme.colors.onAccent} size="small" />
           ) : (
-            <Ionicons color="#ffffff" name={playing ? "pause" : "play"} size={34} />
+            <Ionicons color={theme.colors.onAccent} name={playing ? "pause" : "play"} size={34} />
           )}
         </Pressable>
 
@@ -1248,7 +1248,7 @@ function PlayerCard({
           onPress={onNext}
           style={({ pressed }) => [styles.controlButton, pressed && styles.pressed]}
         >
-          <Ionicons color={ACCENT} name="play-skip-forward" size={30} />
+          <Ionicons color={theme.colors.primary} name="play-skip-forward" size={30} />
         </Pressable>
 
         <Pressable
@@ -1256,7 +1256,7 @@ function PlayerCard({
           style={({ pressed }) => [styles.controlButton, pressed && styles.pressed]}
         >
           <Ionicons
-            color={shuffle ? ACCENT : FAINT}
+            color={shuffle ? theme.colors.primary : theme.colors.textFaint}
             name={shuffle ? "shuffle" : "shuffle-outline"}
             size={22}
           />
@@ -1264,11 +1264,11 @@ function PlayerCard({
       </View>
 
       <View style={styles.volumeRow}>
-        <Ionicons color={FAINT} name="volume-low" size={18} />
+        <Ionicons color={theme.colors.textFaint} name="volume-low" size={18} />
         <View style={styles.volumeSlider}>
           <Slider max={1} onSeek={onVolume} onSliding={onVolume} value={volume} />
         </View>
-        <Ionicons color={FAINT} name="volume-high" size={18} />
+        <Ionicons color={theme.colors.textFaint} name="volume-high" size={18} />
       </View>
 
       <View style={styles.upNext}>
@@ -1287,7 +1287,7 @@ function PlayerCard({
               ]}
             >
               <Ionicons
-                color={index === currentIndex ? ACCENT : FAINT}
+                color={index === currentIndex ? theme.colors.primary : theme.colors.textFaint}
                 name={index === currentIndex ? "volume-high" : "musical-note"}
                 size={16}
               />
@@ -1347,6 +1347,7 @@ function PlaylistsCard({
   refreshControl: RefreshControlElement;
   reordering: boolean;
 }) {
+  const { styles, theme } = useThemeStyles(createStyles);
   if (open) {
     // The built-in "All songs" view mirrors every audio file automatically,
     // so it has no add/remove actions — those only apply to saved playlists.
@@ -1362,7 +1363,7 @@ function PlaylistsCard({
             onPress={onBack}
             style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
           >
-            <Ionicons color={ACCENT} name="arrow-back" size={24} />
+            <Ionicons color={theme.colors.primary} name="arrow-back" size={24} />
           </Pressable>
           <View style={styles.detailHeaderText}>
             <Text numberOfLines={1} style={styles.adminTitle}>
@@ -1423,7 +1424,7 @@ function PlaylistsCard({
                 style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
               >
                 <Ionicons
-                  color={ACCENT}
+                  color={theme.colors.primary}
                   name={track.id === currentTrackId ? "volume-high" : "play-circle"}
                   size={26}
                 />
@@ -1440,7 +1441,7 @@ function PlaylistsCard({
                         pressed && styles.pressed
                       ]}
                     >
-                      <Ionicons color={FAINT} name="chevron-up" size={18} />
+                      <Ionicons color={theme.colors.textFaint} name="chevron-up" size={18} />
                     </Pressable>
                     <Pressable
                       disabled={reordering || index === open.tracks.length - 1}
@@ -1451,14 +1452,14 @@ function PlaylistsCard({
                         pressed && styles.pressed
                       ]}
                     >
-                      <Ionicons color={FAINT} name="chevron-down" size={18} />
+                      <Ionicons color={theme.colors.textFaint} name="chevron-down" size={18} />
                     </Pressable>
                   </View>
                   <Pressable
                     onPress={() => onRemoveTrack(track)}
                     style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
                   >
-                    <Ionicons color="#dc2626" name="remove-circle-outline" size={24} />
+                    <Ionicons color={theme.colors.danger} name="remove-circle-outline" size={24} />
                   </Pressable>
                 </>
               ) : null}
@@ -1493,7 +1494,7 @@ function PlaylistsCard({
         onPress={onOpenAllSongs}
         style={({ pressed }) => [styles.trackRow, pressed && styles.pressed]}
       >
-        <Ionicons color={ACCENT} name="musical-notes" size={20} />
+        <Ionicons color={theme.colors.primary} name="musical-notes" size={20} />
         <View style={styles.userInfo}>
           <Text numberOfLines={1} style={styles.trackName}>
             All songs
@@ -1502,7 +1503,7 @@ function PlaylistsCard({
             {files.length} {files.length === 1 ? "song" : "songs"} · automatic
           </Text>
         </View>
-        <Ionicons color={FAINT} name="chevron-forward" size={18} />
+        <Ionicons color={theme.colors.textFaint} name="chevron-forward" size={18} />
       </Pressable>
 
       {playlists.length === 0 ? (
@@ -1530,13 +1531,13 @@ function PlaylistsCard({
               onPress={() => onRenamePress(playlist)}
               style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
             >
-              <Ionicons color={FAINT} name="pencil" size={20} />
+              <Ionicons color={theme.colors.textFaint} name="pencil" size={20} />
             </Pressable>
             <Pressable
               onPress={() => onDelete(playlist)}
               style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
             >
-              <Ionicons color="#dc2626" name="trash-outline" size={20} />
+              <Ionicons color={theme.colors.danger} name="trash-outline" size={20} />
             </Pressable>
           </View>
         ))
@@ -1544,7 +1545,9 @@ function PlaylistsCard({
       <Text style={styles.cardMeta}>Tap a playlist to open it and play its tracks.</Text>
     </ScrollView>
   );
-}function FilesCard({
+}
+
+function FilesCard({
   currentTrackId,
   files,
   onAddToPlaylistPress,
@@ -1571,6 +1574,7 @@ function PlaylistsCard({
   refreshControl: RefreshControlElement;
   uploading: boolean;
 }) {
+  const { styles, theme } = useThemeStyles(createStyles);
   const [searchQuery, setSearchQuery] = useState("");
   const [favoritesOnly, setFavoritesOnly] = useState(false);
   const query = searchQuery.trim().toLowerCase();
@@ -1607,19 +1611,19 @@ function PlaylistsCard({
 
       <View style={styles.searchRow}>
         <View style={styles.searchBox}>
-          <Ionicons name="search" color={FAINT} size={16} />
+          <Ionicons name="search" color={theme.colors.textFaint} size={16} />
           <TextInput
             autoCapitalize="none"
             autoCorrect={false}
             onChangeText={setSearchQuery}
             placeholder="Search songs, artists, albums…"
-            placeholderTextColor={FAINT}
+            placeholderTextColor={theme.colors.textFaint}
             style={styles.searchInput}
             value={searchQuery}
           />
           {searchQuery !== "" ? (
             <Pressable onPress={() => setSearchQuery("")} style={styles.searchClear}>
-              <Ionicons name="close-circle" color={FAINT} size={16} />
+              <Ionicons name="close-circle" color={theme.colors.textFaint} size={16} />
             </Pressable>
           ) : null}
         </View>
@@ -1637,7 +1641,7 @@ function PlaylistsCard({
             style={[styles.filterChip, favoritesOnly && styles.filterChipActive]}
           >
             <Ionicons
-              color={favoritesOnly ? ACCENT : MUTED}
+              color={favoritesOnly ? theme.colors.primary : theme.colors.textMuted}
               name="star"
               size={12}
             />
@@ -1667,7 +1671,7 @@ function PlaylistsCard({
               style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
             >
               <Ionicons
-                color={ACCENT}
+                color={theme.colors.primary}
                 name={file.id === currentTrackId ? "volume-high" : "play-circle"}
                 size={26}
               />
@@ -1690,7 +1694,7 @@ function PlaylistsCard({
               style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
             >
               <Ionicons
-                color={file.favorite ? "#fbbf24" : FAINT}
+                color={file.favorite ? theme.colors.warning : theme.colors.textFaint}
                 name={file.favorite ? "star" : "star-outline"}
                 size={18}
               />
@@ -1699,31 +1703,31 @@ function PlaylistsCard({
               onPress={() => onRename(file)}
               style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
             >
-              <Ionicons color={FAINT} name="pencil" size={18} />
+              <Ionicons color={theme.colors.textFaint} name="pencil" size={18} />
             </Pressable>
             <Pressable
               onPress={() => onShare(file)}
               style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
             >
-              <Ionicons color={FAINT} name="share-outline" size={18} />
+              <Ionicons color={theme.colors.textFaint} name="share-outline" size={18} />
             </Pressable>
             <Pressable
               onPress={() => onDownload(file)}
               style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
             >
-              <Ionicons color={FAINT} name="download-outline" size={18} />
+              <Ionicons color={theme.colors.textFaint} name="download-outline" size={18} />
             </Pressable>
             <Pressable
               onPress={() => onAddToPlaylistPress(file)}
               style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
             >
-              <Ionicons color={FAINT} name="list" size={20} />
+              <Ionicons color={theme.colors.textFaint} name="list" size={20} />
             </Pressable>
             <Pressable
               onPress={() => onDelete(file)}
               style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
             >
-              <Ionicons color="#dc2626" name="trash-outline" size={18} />
+              <Ionicons color={theme.colors.danger} name="trash-outline" size={18} />
             </Pressable>
           </View>
         ))
@@ -1735,10 +1739,11 @@ function PlaylistsCard({
   );
 }
 
-const styles = StyleSheet.create({
+const createStyles = (theme: Theme) => {
+  return StyleSheet.create({
   root: {
     flex: 1,
-    backgroundColor: "#f8faf8"
+    backgroundColor: theme.colors.background
   },
   center: {
     flex: 1,
@@ -1753,16 +1758,16 @@ const styles = StyleSheet.create({
   title: {
     fontSize: 26,
     fontWeight: "700",
-    color: "#0f172a"
+    color: theme.colors.text
   },
   subtitle: {
     fontSize: 13,
-    color: MUTED,
+    color: theme.colors.textMuted,
     marginTop: 2
   },
   tabs: {
     flexDirection: "row",
-    backgroundColor: "#e6efe9",
+    backgroundColor: theme.colors.track,
     borderRadius: 10,
     padding: 3,
     marginTop: 12
@@ -1774,15 +1779,15 @@ const styles = StyleSheet.create({
     alignItems: "center"
   },
   tabActive: {
-    backgroundColor: "#ffffff"
+    backgroundColor: theme.colors.card
   },
   tabText: {
     fontSize: 14,
     fontWeight: "600",
-    color: MUTED
+    color: theme.colors.textMuted
   },
   tabTextActive: {
-    color: ACCENT
+    color: theme.colors.primary
   },
   cards: {
     flex: 1
@@ -1798,7 +1803,7 @@ const styles = StyleSheet.create({
     width: 160,
     height: 160,
     borderRadius: 20,
-    backgroundColor: ACCENT,
+    backgroundColor: theme.colors.primary,
     alignItems: "center",
     justifyContent: "center",
     alignSelf: "center",
@@ -1808,12 +1813,12 @@ const styles = StyleSheet.create({
   nowTitle: {
     fontSize: 22,
     fontWeight: "700",
-    color: "#0f172a",
+    color: theme.colors.text,
     textAlign: "center"
   },
   nowSubtitle: {
     fontSize: 14,
-    color: MUTED,
+    color: theme.colors.textMuted,
     textAlign: "center",
     marginTop: 4,
     marginBottom: 8
@@ -1829,7 +1834,7 @@ const styles = StyleSheet.create({
   },
   timeText: {
     fontSize: 12,
-    color: MUTED
+    color: theme.colors.textMuted
   },
   controlsRow: {
     flexDirection: "row",
@@ -1845,7 +1850,7 @@ const styles = StyleSheet.create({
     width: 68,
     height: 68,
     borderRadius: 34,
-    backgroundColor: ACCENT,
+    backgroundColor: theme.colors.primary,
     alignItems: "center",
     justifyContent: "center",
     marginHorizontal: 10
@@ -1856,7 +1861,7 @@ const styles = StyleSheet.create({
     top: -4,
     fontSize: 9,
     fontWeight: "800",
-    color: ACCENT
+    color: theme.colors.primary
   },
   volumeRow: {
     flexDirection: "row",
@@ -1875,39 +1880,39 @@ const styles = StyleSheet.create({
   sliderTrack: {
     height: 5,
     borderRadius: 3,
-    backgroundColor: "#d7e2db"
+    backgroundColor: theme.colors.track
   },
   sliderFill: {
     height: 5,
     borderRadius: 3,
-    backgroundColor: ACCENT
+    backgroundColor: theme.colors.primary
   },
   sliderKnob: {
     position: "absolute",
     width: 16,
     height: 16,
     borderRadius: 8,
-    backgroundColor: "#ffffff",
+    backgroundColor: theme.colors.card,
     borderWidth: 2,
-    borderColor: ACCENT,
+    borderColor: theme.colors.primary,
     marginLeft: -8
   },
   upNext: {
     marginTop: 28,
-    backgroundColor: "#ffffff",
+    backgroundColor: theme.colors.card,
     borderRadius: 12,
     borderWidth: 1,
-    borderColor: BORDER,
+    borderColor: theme.colors.border,
     padding: 14
   },
   panelTitle: {
     fontSize: 16,
     fontWeight: "700",
-    color: "#0f172a"
+    color: theme.colors.text
   },
   panelBody: {
     fontSize: 14,
-    color: MUTED,
+    color: theme.colors.textMuted,
     marginTop: 6,
     lineHeight: 20
   },
@@ -1929,49 +1934,49 @@ const styles = StyleSheet.create({
   adminTitle: {
     fontSize: 22,
     fontWeight: "700",
-    color: "#0f172a"
+    color: theme.colors.text
   },
   statusPanel: {
-    backgroundColor: "#ffffff",
+    backgroundColor: theme.colors.card,
     borderRadius: 12,
     borderWidth: 1,
-    borderColor: BORDER,
+    borderColor: theme.colors.border,
     padding: 16,
     marginTop: 8
   },
   trackRow: {
     flexDirection: "row",
     alignItems: "center",
-    backgroundColor: "#ffffff",
+    backgroundColor: theme.colors.card,
     borderRadius: 10,
     borderWidth: 1,
-    borderColor: BORDER,
+    borderColor: theme.colors.border,
     paddingHorizontal: 12,
     paddingVertical: 10,
     marginBottom: 8
   },
   trackRowActive: {
-    borderColor: ACCENT,
-    backgroundColor: "#f0faf7"
+    borderColor: theme.colors.primary,
+    backgroundColor: theme.colors.primarySoft
   },
   trackName: {
     fontSize: 15,
     fontWeight: "600",
-    color: "#0f172a"
+    color: theme.colors.text
   },
   trackNameActive: {
-    color: ACCENT
+    color: theme.colors.primary
   },
   trackMeta: {
     fontSize: 12,
-    color: MUTED,
+    color: theme.colors.textMuted,
     marginTop: 2
   },
   position: {
     width: 24,
     fontSize: 13,
     fontWeight: "700",
-    color: FAINT
+    color: theme.colors.textFaint
   },
   userInfo: {
     flex: 1,
@@ -1982,33 +1987,33 @@ const styles = StyleSheet.create({
   },
   cardMeta: {
     fontSize: 12,
-    color: FAINT,
+    color: theme.colors.textFaint,
     textAlign: "center",
     marginTop: 12
   },
   primaryButton: {
-    backgroundColor: ACCENT,
+    backgroundColor: theme.colors.primary,
     borderRadius: 10,
     paddingVertical: 12,
     paddingHorizontal: 18,
     alignItems: "center"
   },
   primaryText: {
-    color: "#ffffff",
+    color: theme.colors.onAccent,
     fontSize: 15,
     fontWeight: "700"
   },
   secondaryButton: {
-    backgroundColor: "#ffffff",
+    backgroundColor: theme.colors.card,
     borderRadius: 10,
     borderWidth: 1,
-    borderColor: BORDER,
+    borderColor: theme.colors.border,
     paddingVertical: 12,
     paddingHorizontal: 18,
     alignItems: "center"
   },
   secondaryText: {
-    color: ACCENT,
+    color: theme.colors.primary,
     fontSize: 15,
     fontWeight: "600"
   },
@@ -2024,12 +2029,12 @@ const styles = StyleSheet.create({
   },
   modalOverlay: {
     flex: 1,
-    backgroundColor: "rgba(15, 23, 42, 0.45)",
+    backgroundColor: theme.colors.scrim,
     justifyContent: "center",
     padding: 24
   },
   modalCard: {
-    backgroundColor: "#ffffff",
+    backgroundColor: theme.colors.card,
     borderRadius: 16,
     padding: 20
   },
@@ -2045,7 +2050,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     paddingVertical: 8,
     borderBottomWidth: 1,
-    borderBottomColor: BORDER
+    borderBottomColor: theme.colors.border
   },
   reorderButtons: {
     flexDirection: "row",
@@ -2057,8 +2062,8 @@ const styles = StyleSheet.create({
   },
   searchBox: {
     alignItems: "center",
-    backgroundColor: "#ffffff",
-    borderColor: BORDER,
+    backgroundColor: theme.colors.card,
+    borderColor: theme.colors.border,
     borderRadius: 10,
     borderWidth: 1,
     flexDirection: "row",
@@ -2066,7 +2071,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12
   },
   searchInput: {
-    color: "#0f172a",
+    color: theme.colors.text,
     flex: 1,
     fontSize: 15,
     paddingVertical: 10
@@ -2080,8 +2085,8 @@ const styles = StyleSheet.create({
   },
   filterChip: {
     alignItems: "center",
-    backgroundColor: "#ffffff",
-    borderColor: BORDER,
+    backgroundColor: theme.colors.card,
+    borderColor: theme.colors.border,
     borderRadius: 16,
     borderWidth: 1,
     flexDirection: "row",
@@ -2090,42 +2095,43 @@ const styles = StyleSheet.create({
     paddingVertical: 6
   },
   filterChipActive: {
-    backgroundColor: "#e6f4f0",
-    borderColor: ACCENT
+    backgroundColor: theme.colors.primarySoft,
+    borderColor: theme.colors.primary
   },
   filterChipText: {
-    color: MUTED,
+    color: theme.colors.textMuted,
     fontSize: 13,
     fontWeight: "700"
   },
   filterChipTextActive: {
-    color: ACCENT
+    color: theme.colors.primary
   },
   pickerName: {
     fontSize: 15,
     fontWeight: "600",
-    color: "#0f172a"
+    color: theme.colors.text
   },
   pickerMeta: {
     fontSize: 12,
-    color: MUTED,
+    color: theme.colors.textMuted,
     marginTop: 1
   },
   modalTitle: {
     fontSize: 18,
     fontWeight: "700",
-    color: "#0f172a",
+    color: theme.colors.text,
     marginBottom: 12
   },
   input: {
     borderWidth: 1,
-    borderColor: BORDER,
+    borderColor: theme.colors.border,
     borderRadius: 10,
     paddingHorizontal: 14,
     paddingVertical: 12,
     fontSize: 15,
-    color: "#0f172a",
-    backgroundColor: "#f8faf8",
+    color: theme.colors.text,
+    backgroundColor: theme.colors.input,
     marginBottom: 14
   }
-});
+  });
+};

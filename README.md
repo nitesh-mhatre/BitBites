@@ -85,6 +85,69 @@ Set-Location D:\Repos\BitBites
 
 Run that again after WSL restarts because the WSL IP can change.
 
+## Theme System (Phase 1 UI)
+
+The frontend uses a centralized theme system (see `frontend/src/theme/index.tsx`).
+Colors are never hard-coded inside screens or components — everything consumes
+semantic tokens such as `theme.colors.background`, `theme.colors.card`, and
+`theme.colors.primary`.
+
+### Default theme
+
+The default is **C1 "Vault"**, the dark premium digital-vault theme described in
+the BitBites Phase 1 design document:
+
+- Background `#0B0F14`, cards `#151C25`, elevated `#1B2430`
+- Text `#F4F7FA`, secondary `#9AA6B2`, muted `#687481`
+- Primary accent `#38BDF8` (cyan) with `#6366F1` (indigo) gradient
+- Success `#34D399`, warning `#FBBF24`, danger `#FB7185`
+
+### Included themes
+
+`c1` (Vault, default), `light`, `midnight`, `ocean`, `minimal`, and
+`highContrast` are defined. Users switch themes in **Settings → Appearance**;
+the selection is persisted with AsyncStorage (`bitbites.themeName`).
+
+### Adding a theme
+
+1. Add a `ThemeName` literal and a `Theme` object in
+   `frontend/src/theme/index.tsx` using the existing themes as a template.
+2. Register it in the `themes` record and `themeList` array.
+3. It appears automatically in the Settings picker; no screen changes needed.
+
+### Using the theme in code
+
+```tsx
+import { Theme, useThemeStyles } from "./src/theme";
+
+const createStyles = (theme: Theme) =>
+  StyleSheet.create({
+    card: { backgroundColor: theme.colors.card },
+    title: { color: theme.colors.text }
+  });
+
+function MyScreen() {
+  const { styles, theme } = useThemeStyles(createStyles);
+  // styles.card, styles.title, theme.colors.primary, ...
+}
+```
+
+Screens with many styles define a module-level `createStyles(theme)` factory and
+call `useThemeStyles(createStyles)`; inline icon/prop colors use `theme.colors.*`.
+The media viewer and on-image overlays stay dark in every theme so photos and
+video always pop.
+
+### Phase 2 integration points
+
+- Screens are now theme-ready; the visual redesign (hero cards, storage ring,
+  quick actions, albums, map, etc.) can build on the tokens without touching
+  color plumbing.
+- `theme.gradient`, `theme.radius`, `theme.spacing`, and `theme.typography` are
+  available for the new component library.
+- Theme state lives in React context (`useTheme`), so a future
+  Dark/Light/System setting or accent picker can be added without refactoring
+  screens.
+
 ## Planning
 
 Project tasks, progress notes, bug tracking, and milestone checklists live in `planner/`.

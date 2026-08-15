@@ -81,6 +81,14 @@ import {
 import { MusicScreen } from "./src/music";
 import { clearToken, getSavedToken, saveToken } from "./src/storage";
 import {
+  Theme,
+  ThemeColors,
+  ThemeProvider,
+  themeList,
+  useTheme,
+  useThemeStyles
+} from "./src/theme";
+import {
   DEFAULT_SYNC_SETTINGS,
   SyncSettings,
   getLastSyncStart,
@@ -105,11 +113,11 @@ type TypeStat = {
 
 // fileTypeStats buckets backed-up files into Photos / Music / Documents so
 // the dashboard can show where the storage actually went.
-function fileTypeStats(files: BackedUpFile[]) {
+function fileTypeStats(files: BackedUpFile[], colors: Pick<ThemeColors, "primary" | "warning" | "textMuted">) {
   const buckets: { key: string; label: string; icon: TypeStat["icon"]; color: string }[] = [
-    { key: "image", label: "Photos", icon: "images", color: "#0f766e" },
-    { key: "audio", label: "Music", icon: "musical-notes", color: "#d97706" },
-    { key: "other", label: "Documents", icon: "document-text", color: "#64748b" }
+    { key: "image", label: "Photos", icon: "images", color: colors.primary },
+    { key: "audio", label: "Music", icon: "musical-notes", color: colors.warning },
+    { key: "other", label: "Documents", icon: "document-text", color: colors.textMuted }
   ];
   return buckets.map((bucket) => {
     const list = files.filter((file) =>
@@ -128,6 +136,17 @@ function fileTypeStats(files: BackedUpFile[]) {
 }
 
 export default function App() {
+  return (
+    <SafeAreaProvider>
+      <ThemeProvider>
+        <AppContent />
+      </ThemeProvider>
+    </SafeAreaProvider>
+  );
+}
+
+function AppContent() {
+  const { styles, theme } = useThemeStyles(createStyles);
   const [mode, setMode] = useState<Mode>("loading");
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
@@ -183,12 +202,12 @@ export default function App() {
   }
 
   return (
-    <SafeAreaProvider>
-      <StatusBar style="dark" />
+    <>
+      <StatusBar style={theme.dark ? "light" : "dark"} />
       {mode === "loading" ? (
         <SafeAreaView style={styles.safeArea}>
           <View style={styles.center}>
-            <ActivityIndicator size="large" color="#0f766e" />
+            <ActivityIndicator size="large" color={theme.colors.primary} />
           </View>
         </SafeAreaView>
       ) : mode === "main" && user && token ? (
@@ -204,7 +223,7 @@ export default function App() {
           />
         </SafeAreaView>
       )}
-    </SafeAreaProvider>
+    </>
   );
 }
 
@@ -217,6 +236,7 @@ function AuthScreen({
   onSubmit: (username: string, password: string) => Promise<void>;
   onToggle?: () => void;
 }) {
+  const { styles, theme } = useThemeStyles(createStyles);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -260,7 +280,7 @@ function AuthScreen({
             autoCorrect={false}
             onChangeText={setUsername}
             placeholder="Your username"
-            placeholderTextColor="#94a3b8"
+            placeholderTextColor={theme.colors.textFaint}
             style={styles.input}
             value={username}
           />
@@ -270,7 +290,7 @@ function AuthScreen({
             <TextInput
               onChangeText={setPassword}
               placeholder={isRegister ? "At least 8 characters" : "Your password"}
-              placeholderTextColor="#94a3b8"
+              placeholderTextColor={theme.colors.textFaint}
               secureTextEntry={!showPassword}
               style={[styles.input, styles.passwordInput]}
               value={password}
@@ -313,6 +333,7 @@ function DashboardScreen({
   token: string;
   onLogout: () => Promise<void>;
 }) {
+  const { styles, theme } = useThemeStyles(createStyles);
   const [busy, setBusy] = useState(false);
   const [drives, setDrives] = useState<DrivesResult | null>(null);
   const [drivesLoading, setDrivesLoading] = useState(true);
@@ -396,14 +417,14 @@ function DashboardScreen({
   function jobStatusColor(status: string) {
     switch (status) {
       case "completed":
-        return "#16a34a";
+        return theme.colors.success;
       case "failed":
-        return "#dc2626";
+        return theme.colors.danger;
       case "running":
       case "queued":
-        return "#0f766e";
+        return theme.colors.primary;
       default:
-        return "#64748b";
+        return theme.colors.textMuted;
     }
   }
 
@@ -430,7 +451,7 @@ function DashboardScreen({
   const usedFraction = quotaBytes > 0 ? Math.min(storageUsed / quotaBytes, 1) : 0;
   const percentUsed = Math.round(usedFraction * 100);
   const nearFull = quotaBytes > 0 && usedFraction >= 0.9;
-  const typeStats = fileTypeStats(allFiles);
+  const typeStats = fileTypeStats(allFiles, theme.colors);
 
   return (
     <View style={styles.galleryRoot}>
@@ -456,7 +477,7 @@ function DashboardScreen({
               }
             }}
             refreshing={drivesLoading || jobsLoading}
-            tintColor="#0f766e"
+            tintColor={theme.colors.primary}
           />
         }
         style={styles.galleryScroll}
@@ -503,7 +524,7 @@ function DashboardScreen({
               : "Storage mode is loading…"}
         </Text>
         {drivesLoading ? (
-          <ActivityIndicator color="#0f766e" style={styles.userLoading} />
+          <ActivityIndicator color={theme.colors.primary} style={styles.userLoading} />
         ) : drives ? (
           drives.drives.map((drive) => (
             <View key={drive.id} style={styles.driveRow}>
@@ -590,7 +611,7 @@ function DashboardScreen({
       <View style={styles.statusPanel}>
         <Text style={styles.panelTitle}>Backup jobs ({jobs.length})</Text>
         {jobsLoading ? (
-          <ActivityIndicator color="#0f766e" style={styles.userLoading} />
+          <ActivityIndicator color={theme.colors.primary} style={styles.userLoading} />
         ) : jobs.length === 0 ? (
           <Text style={styles.panelBody}>
             No backup jobs yet. Tap “Back up now” to verify your stored files.
@@ -748,6 +769,7 @@ const Tab = createBottomTabNavigator();
 // status bar (clock, battery, network indicators). ScreenShell applies the top
 // safe-area inset so content starts below the system UI.
 function ScreenShell({ children }: { children: React.ReactNode }) {
+  const { styles } = useThemeStyles(createStyles);
   return <SafeAreaView edges={["top"]} style={styles.safeArea}>{children}</SafeAreaView>;
 }
 
@@ -760,17 +782,18 @@ function MainTabs({
   token: string;
   onLogout: () => Promise<void>;
 }) {
+  const { theme } = useTheme();
   useSyncScheduler(token);
   return (
     <Tab.Navigator
       initialRouteName="Gallery"
       screenOptions={{
         headerShown: false,
-        tabBarActiveTintColor: "#0f766e",
-        tabBarInactiveTintColor: "#64748b",
+        tabBarActiveTintColor: theme.colors.primary,
+        tabBarInactiveTintColor: theme.colors.textMuted,
         tabBarStyle: {
-          backgroundColor: "#ffffff",
-          borderTopColor: "#d9e2dc"
+          backgroundColor: theme.colors.card,
+          borderTopColor: theme.colors.border
         }
       }}
     >
@@ -957,6 +980,7 @@ function isVideo(file: BackedUpFile) {
 }
 
 function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
+  const { styles, theme } = useThemeStyles(createStyles);
   const [serverFiles, setServerFiles] = useState<BackedUpFile[]>([]);
   const [localPhotos, setLocalPhotos] = useState<LocalPhoto[]>([]);
   const [uploadedLocalUris, setUploadedLocalUris] = useState<Set<string>>(new Set());
@@ -1434,7 +1458,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                   }
                 }}
                 refreshing={loading}
-                tintColor="#0f766e"
+                tintColor={theme.colors.primary}
               />
             }
           >
@@ -1477,19 +1501,19 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
 
         <View style={styles.searchRow}>
           <View style={styles.searchBox}>
-            <Ionicons name="search" color="#94a3b8" size={16} />
+            <Ionicons name="search" color={theme.colors.textFaint} size={16} />
             <TextInput
               autoCapitalize="none"
               autoCorrect={false}
               onChangeText={setSearchQuery}
               placeholder="Search photos…"
-              placeholderTextColor="#94a3b8"
+              placeholderTextColor={theme.colors.textFaint}
               style={styles.searchInput}
               value={searchQuery}
             />
             {searchQuery !== "" ? (
               <Pressable onPress={() => setSearchQuery("")} style={styles.searchClear}>
-                <Ionicons name="close-circle" color="#94a3b8" size={16} />
+                <Ionicons name="close-circle" color={theme.colors.textFaint} size={16} />
               </Pressable>
             ) : null}
           </View>
@@ -1507,7 +1531,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
               style={[styles.filterChip, favoritesOnly && styles.filterChipActive]}
             >
               <Ionicons
-                color={favoritesOnly ? "#0f766e" : "#64748b"}
+                color={favoritesOnly ? theme.colors.primary : theme.colors.textMuted}
                 name="star"
                 size={12}
               />
@@ -1520,7 +1544,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
 
         {loading ? (
           <View style={styles.galleryState}>
-            <ActivityIndicator color="#0f766e" />
+            <ActivityIndicator color={theme.colors.primary} />
           </View>
         ) : totalPhotos === 0 ? (
           <View style={styles.statusPanel}>
@@ -1544,9 +1568,9 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                 >
                   {isVideo(file) ? (
                     <View style={styles.videoTile}>
-                      <Ionicons name="videocam" color="#94a3b8" size={28} />
+                      <Ionicons name="videocam" color={theme.colors.textFaint} size={28} />
                       <View style={styles.videoPlayBadge}>
-                        <Ionicons name="play" color="#ffffff" size={14} />
+                        <Ionicons name="play" color={theme.colors.onImage} size={14} />
                       </View>
                     </View>
                   ) : (
@@ -1557,13 +1581,13 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                     style={({ pressed }) => [styles.favBadge, pressed && styles.pressed]}
                   >
                     <Ionicons
-                      color={file.favorite ? "#fbbf24" : "#ffffff"}
+                      color={file.favorite ? theme.colors.warning : theme.colors.onImage}
                       name={file.favorite ? "star" : "star-outline"}
                       size={14}
                     />
                   </Pressable>
                   <View style={styles.tileBadge}>
-                    <Ionicons name="cloud-done" color="#ffffff" size={12} />
+                    <Ionicons name="cloud-done" color={theme.colors.onImage} size={12} />
                   </View>
                   <Pressable
                     disabled={deletingId === file.id}
@@ -1572,7 +1596,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                   >
                     <Ionicons
                       name={deletingId === file.id ? "hourglass" : "trash"}
-                      color="#ffffff"
+                      color={theme.colors.onImage}
                       size={14}
                     />
                   </Pressable>
@@ -1591,9 +1615,9 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                     style={({ pressed }) => [styles.tileBadge, pressed && styles.pressed]}
                   >
                     {uploadingUri === photo.uri ? (
-                      <ActivityIndicator color="#ffffff" size="small" />
+                      <ActivityIndicator color={theme.colors.onImage} size="small" />
                     ) : (
-                      <Ionicons name="cloud-upload" color="#ffffff" size={12} />
+                      <Ionicons name="cloud-upload" color={theme.colors.onImage} size={12} />
                     )}
                   </Pressable>
                 </Pressable>
@@ -1624,7 +1648,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                   }
                 }}
                 refreshing={loading}
-                tintColor="#0f766e"
+                tintColor={theme.colors.primary}
               />
             }
           >
@@ -1635,7 +1659,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                     onPress={() => setOpenAlbum(null)}
                     style={({ pressed }) => [styles.backButton, pressed && styles.pressed]}
                   >
-                    <Ionicons name="arrow-back" color="#0f766e" size={20} />
+                    <Ionicons name="arrow-back" color={theme.colors.primary} size={20} />
                   </Pressable>
                   <View style={styles.albumDetailTitleWrap}>
                     <Text style={styles.albumDetailTitle}>{openAlbum.album.name}</Text>
@@ -1647,20 +1671,20 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                     onPress={() => openRenameAlbum(openAlbum.album)}
                     style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
                   >
-                    <Ionicons name="pencil" color="#0f766e" size={18} />
+                    <Ionicons name="pencil" color={theme.colors.primary} size={18} />
                   </Pressable>
                   <Pressable
                     onPress={() => confirmDeleteAlbum(openAlbum.album)}
                     style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
                   >
-                    <Ionicons name="trash" color="#dc2626" size={18} />
+                    <Ionicons name="trash" color={theme.colors.danger} size={18} />
                   </Pressable>
                 </View>
                 <Pressable
                   onPress={openAddPhotos}
                   style={({ pressed }) => [styles.addToAlbumButton, pressed && styles.pressed]}
                 >
-                  <Ionicons name="images-outline" color="#0f766e" size={16} />
+                  <Ionicons name="images-outline" color={theme.colors.primary} size={16} />
                   <Text style={styles.addToAlbumText}>Add photos</Text>
                 </Pressable>
                 {openAlbum.photos.length === 0 ? (
@@ -1684,7 +1708,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                           style={({ pressed }) => [styles.favBadge, pressed && styles.pressed]}
                         >
                           <Ionicons
-                            color={photo.favorite ? "#fbbf24" : "#ffffff"}
+                            color={photo.favorite ? theme.colors.warning : theme.colors.onImage}
                             name={photo.favorite ? "star" : "star-outline"}
                             size={14}
                           />
@@ -1693,7 +1717,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                           onPress={() => removePhotoFromAlbum(photo)}
                           style={({ pressed }) => [styles.trashBadge, pressed && styles.pressed]}
                         >
-                          <Ionicons name="close-circle" color="#ffffff" size={14} />
+                          <Ionicons name="close-circle" color={theme.colors.onImage} size={14} />
                         </Pressable>
                       </Pressable>
                     ))}
@@ -1708,7 +1732,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                     onPress={openCreateAlbum}
                     style={({ pressed }) => [styles.createAlbumButton, pressed && styles.pressed]}
                   >
-                    <Ionicons name="add" color="#ffffff" size={16} />
+                    <Ionicons name="add" color={theme.colors.onAccent} size={16} />
                     <Text style={styles.createAlbumText}>New album</Text>
                   </Pressable>
                 </View>
@@ -1732,7 +1756,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                             <PhotoThumb source={serverThumbSource({ id: album.coverFileId } as BackedUpFile)} />
                           ) : (
                             <View style={styles.albumCoverEmpty}>
-                              <Ionicons name="images-outline" color="#94a3b8" size={28} />
+                              <Ionicons name="images-outline" color={theme.colors.textFaint} size={28} />
                             </View>
                           )}
                         </View>
@@ -1749,13 +1773,13 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                             onPress={() => openRenameAlbum(album)}
                             style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
                           >
-                            <Ionicons name="pencil" color="#0f766e" size={16} />
+                            <Ionicons name="pencil" color={theme.colors.primary} size={16} />
                           </Pressable>
                           <Pressable
                             onPress={() => confirmDeleteAlbum(album)}
                             style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
                           >
-                            <Ionicons name="trash" color="#dc2626" size={16} />
+                            <Ionicons name="trash" color={theme.colors.danger} size={16} />
                           </Pressable>
                         </View>
                       </Pressable>
@@ -1787,7 +1811,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
           pressed && styles.pressed
         ]}
       >
-        <Ionicons name="add" color="#ffffff" size={30} />
+        <Ionicons name="add" color={theme.colors.onAccent} size={30} />
       </Pressable>
 
       {viewingIndex !== null && viewingPhoto ? (
@@ -1824,7 +1848,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
               onChangeText={setAlbumName}
               onSubmitEditing={saveAlbum}
               placeholder="Album name"
-              placeholderTextColor="#94a3b8"
+              placeholderTextColor={theme.colors.textFaint}
               style={styles.input}
               value={albumName}
             />
@@ -1841,7 +1865,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                 style={({ pressed }) => [styles.primaryButton, pressed && styles.pressed]}
               >
                 {albumBusy ? (
-                  <ActivityIndicator color="#ffffff" />
+                  <ActivityIndicator color={theme.colors.onAccent} />
                 ) : (
                   <Text style={styles.primaryText}>
                     {albumModal?.mode === "rename" ? "Rename" : "Create"}
@@ -1868,7 +1892,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                 onPress={() => setAddPhotosOpen(false)}
                 style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
               >
-                <Ionicons name="close" color="#64748b" size={20} />
+                <Ionicons name="close" color={theme.colors.textMuted} size={20} />
               </Pressable>
             </View>
             <ScrollView style={styles.pickerScroll}>
@@ -1888,12 +1912,12 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                         <PhotoThumb source={serverThumbSource(file)} />
                         {inAlbum ? (
                           <View style={styles.pickerInAlbum}>
-                            <Ionicons name="checkmark-done" color="#ffffff" size={12} />
+                            <Ionicons name="checkmark-done" color={theme.colors.onImage} size={12} />
                           </View>
                         ) : (
                           <View style={[styles.pickerCheck, selected && styles.pickerCheckOn]}>
                             {selected ? (
-                              <Ionicons name="checkmark" color="#ffffff" size={12} />
+                              <Ionicons name="checkmark" color={theme.colors.onImage} size={12} />
                             ) : null}
                           </View>
                         )}
@@ -1913,7 +1937,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
               ]}
             >
               {albumBusy ? (
-                <ActivityIndicator color="#ffffff" />
+                <ActivityIndicator color={theme.colors.onAccent} />
               ) : (
                 <Text style={styles.primaryText}>
                   Add {pickerSelected.size} {pickerSelected.size === 1 ? "photo" : "photos"}
@@ -1947,6 +1971,7 @@ type ViewerPhoto =
 const MAX_ZOOM = 4;
 
 function PhotoThumb({ source }: { source: ImageSourcePropType }) {
+  const { styles, theme } = useThemeStyles(createStyles);
   const [status, setStatus] = useState<"loading" | "loaded" | "error">("loading");
 
   return (
@@ -1960,12 +1985,12 @@ function PhotoThumb({ source }: { source: ImageSourcePropType }) {
       />
       {status === "loading" ? (
         <View style={styles.photoThumbOverlay}>
-          <ActivityIndicator color="#0f766e" size="small" />
+          <ActivityIndicator color={theme.colors.primary} size="small" />
         </View>
       ) : null}
       {status === "error" ? (
         <View style={styles.photoThumbOverlay}>
-          <Ionicons name="image-outline" color="#94a3b8" size={24} />
+          <Ionicons name="image-outline" color={theme.colors.textFaint} size={24} />
         </View>
       ) : null}
     </View>
@@ -1986,6 +2011,7 @@ function touchesDistance(event: GestureResponderEvent) {
 }
 
 function ZoomableImage({ source, onTap }: { source: ImageSourcePropType; onTap: () => void }) {
+  const { styles, theme } = useThemeStyles(createStyles);
   const [scale, setScale] = useState(1);
   const [translate, setTranslate] = useState({ x: 0, y: 0 });
   const [status, setStatus] = useState<"loading" | "loaded" | "error">("loading");
@@ -2136,7 +2162,7 @@ function ZoomableImage({ source, onTap }: { source: ImageSourcePropType; onTap: 
       >
         {status === "error" ? (
           <View style={styles.viewerState}>
-            <Ionicons name="alert-circle-outline" color="#94a3b8" size={44} />
+            <Ionicons name="alert-circle-outline" color={theme.colors.textFaint} size={44} />
             <Text style={styles.viewerStateText}>Couldn't load this image</Text>
             <Pressable
               onPress={retry}
@@ -2168,7 +2194,7 @@ function ZoomableImage({ source, onTap }: { source: ImageSourcePropType; onTap: 
             />
             {status === "loading" ? (
               <View style={styles.viewerState}>
-                <ActivityIndicator color="#ffffff" size="large" />
+                <ActivityIndicator color={theme.colors.onImage} size="large" />
                 <Text style={styles.viewerStateText}>Loading…</Text>
               </View>
             ) : null}
@@ -2190,6 +2216,7 @@ function shortHash(sha256: string) {
 // failures surface through the player's statusChange event (there is no
 // onError prop on VideoView).
 function ServerVideo({ source }: { source: ImageSourcePropType }) {
+  const { styles, theme } = useThemeStyles(createStyles);
   const uri = typeof source === "object" && source !== null && "uri" in source ? source.uri : "";
   const player = useVideoPlayer(uri || null, (instance) => {
     instance.play();
@@ -2201,7 +2228,7 @@ function ServerVideo({ source }: { source: ImageSourcePropType }) {
     <View style={styles.videoContainer}>
       {error ? (
         <View style={styles.videoError}>
-          <Ionicons name="alert-circle-outline" color="#94a3b8" size={40} />
+          <Ionicons name="alert-circle-outline" color={theme.colors.textFaint} size={40} />
           <Text style={styles.videoErrorText}>Could not play this video</Text>
         </View>
       ) : (
@@ -2231,6 +2258,7 @@ function PhotoViewer({
   onNavigate: (index: number) => void;
   onDelete: () => void;
 }) {
+  const { styles, theme } = useThemeStyles(createStyles);
   const { width, height } = useWindowDimensions();
   const scrollRef = useRef<ScrollView>(null);
   const photo = photos[index];
@@ -2390,26 +2418,26 @@ function PhotoViewer({
                     onPress={openInMaps}
                     style={({ pressed }) => [styles.viewerIconButton, pressed && styles.pressed]}
                   >
-                    <Ionicons name="map-outline" color="#ffffff" size={20} />
+                    <Ionicons name="map-outline" color={theme.colors.onImage} size={20} />
                   </Pressable>
                 ) : null}
                 <Pressable
                   onPress={sharePhoto}
                   style={({ pressed }) => [styles.viewerIconButton, pressed && styles.pressed]}
                 >
-                  <Ionicons name="share-outline" color="#ffffff" size={20} />
+                  <Ionicons name="share-outline" color={theme.colors.onImage} size={20} />
                 </Pressable>
                 <Pressable
                   onPress={saveToPhotos}
                   style={({ pressed }) => [styles.viewerIconButton, pressed && styles.pressed]}
                 >
-                  <Ionicons name="download-outline" color="#ffffff" size={20} />
+                  <Ionicons name="download-outline" color={theme.colors.onImage} size={20} />
                 </Pressable>
                 <Pressable
                   onPress={onDelete}
                   style={({ pressed }) => [styles.viewerIconButton, pressed && styles.pressed]}
                 >
-                  <Ionicons name="trash" color="#ffffff" size={20} />
+                  <Ionicons name="trash" color={theme.colors.onImage} size={20} />
                 </Pressable>
               </>
             ) : null}
@@ -2417,7 +2445,7 @@ function PhotoViewer({
               onPress={onClose}
               style={({ pressed }) => [styles.viewerIconButton, pressed && styles.pressed]}
             >
-              <Ionicons name="close" color="#ffffff" size={24} />
+              <Ionicons name="close" color={theme.colors.onImage} size={24} />
             </Pressable>
           </View>
         </View>
@@ -2441,7 +2469,7 @@ function PhotoViewer({
                     style={({ pressed }) => [styles.viewerVerifyButton, pressed && styles.pressed]}
                   >
                     {verifying ? (
-                      <ActivityIndicator color="#ffffff" size="small" />
+                      <ActivityIndicator color={theme.colors.onImage} size="small" />
                     ) : verifyResult === "verified" ? (
                       <Text style={styles.viewerVerifyText}>✓ Intact</Text>
                     ) : verifyResult === "corrupt" ? (
@@ -2466,6 +2494,7 @@ function PhotoViewer({
 }
 
 function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
+  const { styles, theme } = useThemeStyles(createStyles);
   const [folders, setFolders] = useState<Folder[]>([]);
   const [files, setFiles] = useState<BackedUpFile[]>([]);
   const [loading, setLoading] = useState(true);
@@ -2751,7 +2780,7 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
           onPress={() => openDocument(file)}
           style={({ pressed }) => [styles.docMain, pressed && styles.pressed]}
         >
-          <Ionicons name="document-text" color="#0f766e" size={20} />
+          <Ionicons name="document-text" color={theme.colors.primary} size={20} />
           <View style={styles.userInfo}>
             <Text numberOfLines={1} style={styles.userName}>{file.name}</Text>
             <Text style={styles.userRole}>
@@ -2763,7 +2792,7 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
             style={({ pressed }) => [styles.rowIconButton, pressed && styles.pressed]}
           >
             <Ionicons
-              color={file.favorite ? "#fbbf24" : "#94a3b8"}
+              color={file.favorite ? theme.colors.warning : theme.colors.textFaint}
               name={file.favorite ? "star" : "star-outline"}
               size={18}
             />
@@ -2776,7 +2805,7 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
             style={({ pressed }) => [styles.editButton, pressed && styles.pressed]}
           >
             {openingId === file.id ? (
-              <ActivityIndicator color="#0f766e" size="small" />
+              <ActivityIndicator color={theme.colors.primary} size="small" />
             ) : (
               <Text style={styles.editText}>Open</Text>
             )}
@@ -2793,9 +2822,9 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
             style={({ pressed }) => [styles.iconTextButton, pressed && styles.pressed]}
           >
             {downloadingId === file.id ? (
-              <ActivityIndicator color="#0f766e" size="small" />
+              <ActivityIndicator color={theme.colors.primary} size="small" />
             ) : (
-              <Ionicons name="download-outline" color="#0f766e" size={18} />
+              <Ionicons name="download-outline" color={theme.colors.primary} size={18} />
             )}
           </Pressable>
           <Pressable
@@ -2824,7 +2853,7 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
               }
             }}
             refreshing={loading}
-            tintColor="#0f766e"
+            tintColor={theme.colors.primary}
           />
         }
         style={styles.galleryScroll}
@@ -2864,19 +2893,19 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
 
         <View style={styles.searchRow}>
           <View style={styles.searchBox}>
-            <Ionicons name="search" color="#94a3b8" size={16} />
+            <Ionicons name="search" color={theme.colors.textFaint} size={16} />
             <TextInput
               autoCapitalize="none"
               autoCorrect={false}
               onChangeText={setSearchQuery}
               placeholder="Search documents…"
-              placeholderTextColor="#94a3b8"
+              placeholderTextColor={theme.colors.textFaint}
               style={styles.searchInput}
               value={searchQuery}
             />
             {searchQuery !== "" ? (
               <Pressable onPress={() => setSearchQuery("")} style={styles.searchClear}>
-                <Ionicons name="close-circle" color="#94a3b8" size={16} />
+                <Ionicons name="close-circle" color={theme.colors.textFaint} size={16} />
               </Pressable>
             ) : null}
           </View>
@@ -2894,7 +2923,7 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
               style={[styles.filterChip, favoritesOnly && styles.filterChipActive]}
             >
               <Ionicons
-                color={favoritesOnly ? "#0f766e" : "#64748b"}
+                color={favoritesOnly ? theme.colors.primary : theme.colors.textMuted}
                 name="star"
                 size={12}
               />
@@ -2920,7 +2949,7 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
             ))}
           </View>
           {loading ? (
-            <ActivityIndicator color="#0f766e" style={styles.userLoading} />
+            <ActivityIndicator color={theme.colors.primary} style={styles.userLoading} />
           ) : childFolders.length === 0 && folderDocuments.length === 0 ? (
             <Text style={styles.panelBody}>
               This folder is empty. Use “New Folder” to organize, or “Add” to back up a document
@@ -2934,7 +2963,7 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
                     onPress={() => enterFolder(folder)}
                     style={({ pressed }) => [styles.docMain, pressed && styles.pressed]}
                   >
-                    <Ionicons name="folder" color="#d97706" size={22} />
+                    <Ionicons name="folder" color={theme.colors.folder} size={22} />
                     <View style={styles.userInfo}>
                       <Text numberOfLines={1} style={styles.userName}>{folder.name}</Text>
                       <Text style={styles.userRole}>Folder</Text>
@@ -2963,7 +2992,7 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
         <View style={styles.statusPanel}>
           <Text style={styles.panelTitle}>Recent documents</Text>
           {loading ? (
-            <ActivityIndicator color="#0f766e" style={styles.userLoading} />
+            <ActivityIndicator color={theme.colors.primary} style={styles.userLoading} />
           ) : recentDocuments.length === 0 ? (
             <Text style={styles.panelBody}>
               No documents backed up yet. Tap “Add” to back up a file from this device.
@@ -2994,7 +3023,7 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
               onChangeText={setFolderName}
               onSubmitEditing={createNewFolder}
               placeholder="e.g. Taxes 2026"
-              placeholderTextColor="#94a3b8"
+              placeholderTextColor={theme.colors.textFaint}
               style={styles.input}
               value={folderName}
             />
@@ -3050,7 +3079,7 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
               onChangeText={setRenameName}
               onSubmitEditing={saveRename}
               placeholder="New name"
-              placeholderTextColor="#94a3b8"
+              placeholderTextColor={theme.colors.textFaint}
               style={styles.input}
               value={renameName}
             />
@@ -3095,6 +3124,8 @@ function sanitizeFileName(name: string) {
 
 
 function SettingsScreen({ user }: { user: AuthUser }) {
+  const { styles, theme } = useThemeStyles(createStyles);
+  const { themeName, setThemeName } = useTheme();
   const [settings, setSettings] = useState<SyncSettings>(DEFAULT_SYNC_SETTINGS);
   const [savingSettings, setSavingSettings] = useState(false);
   const [lastSyncLabel, setLastSyncLabel] = useState<string | null>(null);
@@ -3147,6 +3178,63 @@ function SettingsScreen({ user }: { user: AuthUser }) {
         </View>
 
         <View style={styles.statusPanel}>
+          <Text style={styles.panelTitle}>Appearance</Text>
+          <Text style={styles.panelBody}>
+            Choose the BitBites theme. The Vault theme is the default; your choice is saved on this
+            device.
+          </Text>
+          <View style={styles.themeGrid}>
+            {themeList.map((item) => {
+              const active = themeName === item.name;
+              return (
+                <Pressable
+                  accessibilityLabel={`${item.label} theme`}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  key={item.name}
+                  onPress={() => setThemeName(item.name)}
+                  style={({ pressed }) => [
+                    styles.themeCard,
+                    active && styles.themeCardActive,
+                    pressed && styles.pressed
+                  ]}
+                >
+                  <View style={[styles.themeSwatch, { backgroundColor: item.colors.background }]}>
+                    <View style={[styles.themeSwatchCard, { backgroundColor: item.colors.card }]}>
+                      <View
+                        style={[
+                          styles.themeSwatchAccent,
+                          { backgroundColor: item.colors.primary }
+                        ]}
+                      />
+                      <View style={[styles.themeSwatchLine, { backgroundColor: item.colors.text }]} />
+                      <View
+                        style={[styles.themeSwatchLine, styles.themeSwatchLineDim, { backgroundColor: item.colors.textMuted }]}
+                      />
+                    </View>
+                  </View>
+                  <View style={styles.themeCardRow}>
+                    <View style={styles.themeCardText}>
+                      <Text style={styles.themeCardName}>{item.label}</Text>
+                      <Text numberOfLines={2} style={styles.themeCardDesc}>
+                        {item.description}
+                      </Text>
+                    </View>
+                    {active ? (
+                      <Ionicons
+                        color={theme.colors.primary}
+                        name="checkmark-circle"
+                        size={20}
+                      />
+                    ) : null}
+                  </View>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+
+        <View style={styles.statusPanel}>
           <Text style={styles.panelTitle}>System</Text>
           <Text style={styles.panelBody}>
             Automatic sync backs up not-yet-backed-up photos on a schedule while the app is open.
@@ -3155,8 +3243,8 @@ function SettingsScreen({ user }: { user: AuthUser }) {
             <Text style={styles.switchLabel}>Automatic sync</Text>
             <Switch
               onValueChange={(enabled) => setSettings((prev) => ({ ...prev, enabled }))}
-              thumbColor={settings.enabled ? "#0f766e" : "#e2e8f0"}
-              trackColor={{ false: "#cbd5e1", true: "#99c7c1" }}
+              thumbColor={settings.enabled ? theme.colors.primary : theme.colors.switchOff}
+              trackColor={{ false: theme.colors.switchOff, true: theme.colors.switchOn }}
               value={settings.enabled}
             />
           </View>
@@ -3215,6 +3303,7 @@ function AdminScreen({
   token: string;
   currentUser: AuthUser;
 }) {
+  const { styles, theme } = useThemeStyles(createStyles);
   const [users, setUsers] = useState<AuthUser[]>([]);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -3426,7 +3515,7 @@ function AdminScreen({
             JBOD).
           </Text>
           {drivesLoading ? (
-            <ActivityIndicator color="#0f766e" style={styles.userLoading} />
+            <ActivityIndicator color={theme.colors.primary} style={styles.userLoading} />
           ) : drives ? (
             <>
               <View style={styles.modeRow}>
@@ -3483,7 +3572,7 @@ function AdminScreen({
         <View style={styles.statusPanel}>
           <Text style={styles.panelTitle}>Users ({users.length})</Text>
           {loading ? (
-            <ActivityIndicator color="#0f766e" style={styles.userLoading} />
+            <ActivityIndicator color={theme.colors.primary} style={styles.userLoading} />
           ) : users.length === 0 ? (
             <Text style={styles.panelBody}>No users yet.</Text>
           ) : (
@@ -3546,7 +3635,7 @@ function AdminScreen({
               autoCorrect={false}
               onChangeText={setEditUsername}
               placeholder="Username"
-              placeholderTextColor="#94a3b8"
+              placeholderTextColor={theme.colors.textFaint}
               style={styles.input}
               value={editUsername}
             />
@@ -3555,7 +3644,7 @@ function AdminScreen({
             <TextInput
               onChangeText={setEditPassword}
               placeholder="At least 8 characters"
-              placeholderTextColor="#94a3b8"
+              placeholderTextColor={theme.colors.textFaint}
               secureTextEntry
               style={styles.input}
               value={editPassword}
@@ -3566,8 +3655,8 @@ function AdminScreen({
               <Switch
                 disabled={editing?.id === currentUser.id}
                 onValueChange={setEditIsAdmin}
-                thumbColor={editIsAdmin ? "#0f766e" : "#e2e8f0"}
-                trackColor={{ false: "#cbd5e1", true: "#99c7c1" }}
+                thumbColor={editIsAdmin ? theme.colors.primary : theme.colors.switchOff}
+                trackColor={{ false: theme.colors.switchOff, true: theme.colors.switchOn }}
                 value={editIsAdmin}
               />
             </View>
@@ -3580,7 +3669,7 @@ function AdminScreen({
               keyboardType="number-pad"
               onChangeText={setEditQuota}
               placeholder="e.g. 1024"
-              placeholderTextColor="#94a3b8"
+              placeholderTextColor={theme.colors.textFaint}
               style={styles.input}
               value={editQuota}
             />
@@ -3630,10 +3719,11 @@ function AdminScreen({
   );
 }
 
-const styles = StyleSheet.create({
+const createStyles = (theme: Theme) => {
+  return StyleSheet.create({
   safeArea: {
     flex: 1,
-    backgroundColor: "#f7faf8"
+    backgroundColor: theme.colors.background
   },
   center: {
     flex: 1,
@@ -3654,46 +3744,46 @@ const styles = StyleSheet.create({
   },
   logoBadge: {
     alignItems: "center",
-    backgroundColor: "#0f766e",
+    backgroundColor: theme.colors.primary,
     borderRadius: 36,
     elevation: 4,
     height: 72,
     justifyContent: "center",
     marginBottom: 18,
-    shadowColor: "#0f766e",
+    shadowColor: theme.colors.primary,
     shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.3,
     shadowRadius: 8,
     width: 72
   },
   logoText: {
-    color: "#ffffff",
+    color: theme.colors.onAccent,
     fontSize: 28,
     fontWeight: "900",
     letterSpacing: 1
   },
   brand: {
-    color: "#0f172a",
+    color: theme.colors.text,
     fontSize: 38,
     fontWeight: "800",
     letterSpacing: 0
   },
   subtitle: {
-    color: "#475569",
+    color: theme.colors.textSecondary,
     fontSize: 16,
     lineHeight: 24,
     marginTop: 8,
     textAlign: "center"
   },
   formCard: {
-    backgroundColor: "#ffffff",
-    borderColor: "#d9e2dc",
+    backgroundColor: theme.colors.card,
+    borderColor: theme.colors.border,
     borderRadius: 16,
     borderWidth: 1,
     elevation: 2,
     gap: 12,
     padding: 20,
-    shadowColor: "#0f172a",
+    shadowColor: theme.colors.scrim,
     shadowOffset: { width: 0, height: 6 },
     shadowOpacity: 0.08,
     shadowRadius: 16
@@ -3707,7 +3797,7 @@ const styles = StyleSheet.create({
   },
   eyeButton: {
     alignItems: "center",
-    borderColor: "#cbd5e1",
+    borderColor: theme.colors.borderStrong,
     borderRadius: 10,
     borderWidth: 1,
     justifyContent: "center",
@@ -3715,40 +3805,40 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14
   },
   eyeText: {
-    color: "#0f766e",
+    color: theme.colors.primary,
     fontSize: 14,
     fontWeight: "800"
   },
   label: {
-    color: "#334155",
+    color: theme.colors.textSecondary,
     fontSize: 14,
     fontWeight: "700"
   },
   input: {
-    backgroundColor: "#ffffff",
-    borderColor: "#cbd5e1",
+    backgroundColor: theme.colors.card,
+    borderColor: theme.colors.borderStrong,
     borderRadius: 10,
     borderWidth: 1,
-    color: "#0f172a",
+    color: theme.colors.text,
     fontSize: 16,
     minHeight: 52,
     paddingHorizontal: 14
   },
   primaryButton: {
     alignItems: "center",
-    backgroundColor: "#0f766e",
+    backgroundColor: theme.colors.primary,
     borderRadius: 10,
     elevation: 3,
     minHeight: 52,
     justifyContent: "center",
     marginTop: 8,
-    shadowColor: "#0f766e",
+    shadowColor: theme.colors.primary,
     shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.25,
     shadowRadius: 8
   },
   primaryText: {
-    color: "#ffffff",
+    color: theme.colors.onAccent,
     fontSize: 16,
     fontWeight: "800"
   },
@@ -3757,7 +3847,7 @@ const styles = StyleSheet.create({
     paddingVertical: 12
   },
   linkText: {
-    color: "#0f766e",
+    color: theme.colors.primary,
     fontSize: 15,
     fontWeight: "700"
   },
@@ -3792,18 +3882,18 @@ const styles = StyleSheet.create({
     justifyContent: "space-between"
   },
   gallerySubtitle: {
-    color: "#475569",
+    color: theme.colors.textSecondary,
     fontSize: 14,
     marginTop: 2
   },
   photoCountBadge: {
-    backgroundColor: "#0f766e",
+    backgroundColor: theme.colors.primary,
     borderRadius: 16,
     paddingHorizontal: 12,
     paddingVertical: 6
   },
   photoCountText: {
-    color: "#ffffff",
+    color: theme.colors.onAccent,
     fontSize: 13,
     fontWeight: "800"
   },
@@ -3813,27 +3903,27 @@ const styles = StyleSheet.create({
     justifyContent: "space-between"
   },
   storagePercent: {
-    color: "#0f766e",
+    color: theme.colors.primary,
     fontSize: 14,
     fontWeight: "800"
   },
   storageBarTrack: {
-    backgroundColor: "#e2e8f0",
+    backgroundColor: theme.colors.track,
     borderRadius: 6,
     height: 10,
     marginTop: 14,
     overflow: "hidden"
   },
   storageBarFill: {
-    backgroundColor: "#0f766e",
+    backgroundColor: theme.colors.primary,
     borderRadius: 6,
     height: "100%"
   },
   storageBarFillFull: {
-    backgroundColor: "#dc2626"
+    backgroundColor: theme.colors.danger
   },
   storageCaption: {
-    color: "#64748b",
+    color: theme.colors.textMuted,
     fontSize: 13,
     marginTop: 8,
     textAlign: "center"
@@ -3852,7 +3942,7 @@ const styles = StyleSheet.create({
   },
   photoThumb: {
     aspectRatio: 1,
-    backgroundColor: "#e2e8f0",
+    backgroundColor: theme.colors.track,
     borderRadius: 8,
     overflow: "hidden",
     width: "100%"
@@ -3869,14 +3959,14 @@ const styles = StyleSheet.create({
   videoTile: {
     alignItems: "center",
     aspectRatio: 1,
-    backgroundColor: "#e2e8f0",
+    backgroundColor: theme.colors.track,
     borderRadius: 8,
     justifyContent: "center",
     width: "100%"
   },
   videoPlayBadge: {
     alignItems: "center",
-    backgroundColor: "rgba(15, 23, 42, 0.65)",
+    backgroundColor: theme.colors.overlay,
     borderRadius: 15,
     bottom: 6,
     height: 30,
@@ -3899,7 +3989,7 @@ const styles = StyleSheet.create({
     gap: 8
   },
   videoErrorText: {
-    color: "#94a3b8",
+    color: theme.colors.textFaint,
     fontSize: 14
   },
   viewerState: {
@@ -3909,24 +3999,24 @@ const styles = StyleSheet.create({
     justifyContent: "center"
   },
   viewerStateText: {
-    color: "#94a3b8",
+    color: theme.colors.textFaint,
     fontSize: 14
   },
   viewerRetryButton: {
-    backgroundColor: "rgba(255, 255, 255, 0.15)",
+    backgroundColor: theme.colors.viewerButton,
     borderRadius: 20,
     marginTop: 4,
     paddingHorizontal: 20,
     paddingVertical: 10
   },
   viewerRetryText: {
-    color: "#ffffff",
+    color: theme.colors.onAccent,
     fontSize: 14,
     fontWeight: "700"
   },
   tileBadge: {
     alignItems: "center",
-    backgroundColor: "rgba(15, 23, 42, 0.65)",
+    backgroundColor: theme.colors.overlay,
     borderRadius: 12,
     height: 24,
     justifyContent: "center",
@@ -3937,7 +4027,7 @@ const styles = StyleSheet.create({
   },
   favBadge: {
     alignItems: "center",
-    backgroundColor: "rgba(15, 23, 42, 0.65)",
+    backgroundColor: theme.colors.overlay,
     borderRadius: 12,
     bottom: 6,
     height: 24,
@@ -3952,8 +4042,8 @@ const styles = StyleSheet.create({
   },
   searchBox: {
     alignItems: "center",
-    backgroundColor: "#ffffff",
-    borderColor: "#d9e2dc",
+    backgroundColor: theme.colors.card,
+    borderColor: theme.colors.border,
     borderRadius: 10,
     borderWidth: 1,
     flexDirection: "row",
@@ -3961,7 +4051,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12
   },
   searchInput: {
-    color: "#0f172a",
+    color: theme.colors.text,
     flex: 1,
     fontSize: 15,
     paddingVertical: 10
@@ -3975,8 +4065,8 @@ const styles = StyleSheet.create({
   },
   filterChip: {
     alignItems: "center",
-    backgroundColor: "#ffffff",
-    borderColor: "#d9e2dc",
+    backgroundColor: theme.colors.card,
+    borderColor: theme.colors.border,
     borderRadius: 16,
     borderWidth: 1,
     flexDirection: "row",
@@ -3985,16 +4075,16 @@ const styles = StyleSheet.create({
     paddingVertical: 6
   },
   filterChipActive: {
-    backgroundColor: "#e6f4f0",
-    borderColor: "#0f766e"
+    backgroundColor: theme.colors.primarySoft,
+    borderColor: theme.colors.primary
   },
   filterChipText: {
-    color: "#64748b",
+    color: theme.colors.textMuted,
     fontSize: 13,
     fontWeight: "700"
   },
   filterChipTextActive: {
-    color: "#0f766e"
+    color: theme.colors.primary
   },
   typeStatRow: {
     alignItems: "center",
@@ -4003,18 +4093,18 @@ const styles = StyleSheet.create({
     marginTop: 10
   },
   typeStatLabel: {
-    color: "#0f172a",
+    color: theme.colors.text,
     fontSize: 14,
     fontWeight: "600",
     width: 84
   },
   typeStatCount: {
-    color: "#64748b",
+    color: theme.colors.textMuted,
     fontSize: 12,
     width: 60
   },
   typeStatBar: {
-    backgroundColor: "#e6efe9",
+    backgroundColor: theme.colors.track,
     borderRadius: 4,
     flex: 1,
     height: 8,
@@ -4025,14 +4115,14 @@ const styles = StyleSheet.create({
     height: 8
   },
   typeStatBytes: {
-    color: "#64748b",
+    color: theme.colors.textMuted,
     fontSize: 12,
     minWidth: 56,
     textAlign: "right"
   },
   trashBadge: {
     alignItems: "center",
-    backgroundColor: "rgba(15, 23, 42, 0.65)",
+    backgroundColor: theme.colors.overlay,
     borderRadius: 13,
     height: 26,
     justifyContent: "center",
@@ -4042,13 +4132,13 @@ const styles = StyleSheet.create({
     width: 26
   },
   galleryMeta: {
-    color: "#64748b",
+    color: theme.colors.textMuted,
     fontSize: 13,
     marginTop: 12,
     textAlign: "center"
   },
   galleryTabs: {
-    backgroundColor: "#e2e8f0",
+    backgroundColor: theme.colors.track,
     borderRadius: 10,
     flexDirection: "row",
     padding: 3
@@ -4059,15 +4149,15 @@ const styles = StyleSheet.create({
     paddingVertical: 7
   },
   galleryTabActive: {
-    backgroundColor: "#ffffff"
+    backgroundColor: theme.colors.card
   },
   galleryTabText: {
-    color: "#64748b",
+    color: theme.colors.textMuted,
     fontSize: 14,
     fontWeight: "700"
   },
   galleryTabTextActive: {
-    color: "#0f766e"
+    color: theme.colors.primary
   },
   collectionsHeader: {
     alignItems: "center",
@@ -4076,7 +4166,7 @@ const styles = StyleSheet.create({
   },
   createAlbumButton: {
     alignItems: "center",
-    backgroundColor: "#0f766e",
+    backgroundColor: theme.colors.primary,
     borderRadius: 10,
     flexDirection: "row",
     gap: 6,
@@ -4084,7 +4174,7 @@ const styles = StyleSheet.create({
     paddingVertical: 9
   },
   createAlbumText: {
-    color: "#ffffff",
+    color: theme.colors.onAccent,
     fontSize: 14,
     fontWeight: "800"
   },
@@ -4094,8 +4184,8 @@ const styles = StyleSheet.create({
     gap: 12
   },
   albumTile: {
-    backgroundColor: "#ffffff",
-    borderColor: "#e2e8f0",
+    backgroundColor: theme.colors.card,
+    borderColor: theme.colors.border,
     borderRadius: 12,
     borderWidth: 1,
     padding: 10,
@@ -4109,7 +4199,7 @@ const styles = StyleSheet.create({
   },
   albumCoverEmpty: {
     alignItems: "center",
-    backgroundColor: "#f1f5f9",
+    backgroundColor: theme.colors.surface,
     borderRadius: 8,
     height: "100%",
     justifyContent: "center",
@@ -4119,12 +4209,12 @@ const styles = StyleSheet.create({
     marginTop: 8
   },
   albumTileName: {
-    color: "#0f172a",
+    color: theme.colors.text,
     fontSize: 14,
     fontWeight: "800"
   },
   albumTileCount: {
-    color: "#64748b",
+    color: theme.colors.textMuted,
     fontSize: 12,
     marginTop: 2
   },
@@ -4148,7 +4238,7 @@ const styles = StyleSheet.create({
   },
   backButton: {
     alignItems: "center",
-    backgroundColor: "#e6f4f0",
+    backgroundColor: theme.colors.primarySoft,
     borderRadius: 10,
     height: 38,
     justifyContent: "center",
@@ -4158,19 +4248,19 @@ const styles = StyleSheet.create({
     flex: 1
   },
   albumDetailTitle: {
-    color: "#0f172a",
+    color: theme.colors.text,
     fontSize: 18,
     fontWeight: "800"
   },
   albumDetailSubtitle: {
-    color: "#64748b",
+    color: theme.colors.textMuted,
     fontSize: 13,
     marginTop: 2
   },
   addToAlbumButton: {
     alignItems: "center",
     alignSelf: "flex-start",
-    backgroundColor: "#e6f4f0",
+    backgroundColor: theme.colors.primarySoft,
     borderRadius: 10,
     flexDirection: "row",
     gap: 6,
@@ -4178,12 +4268,12 @@ const styles = StyleSheet.create({
     paddingVertical: 9
   },
   addToAlbumText: {
-    color: "#0f766e",
+    color: theme.colors.primary,
     fontSize: 14,
     fontWeight: "800"
   },
   pickerCard: {
-    backgroundColor: "#ffffff",
+    backgroundColor: theme.colors.card,
     borderRadius: 16,
     height: "85%",
     padding: 20
@@ -4199,7 +4289,7 @@ const styles = StyleSheet.create({
   },
   pickerInAlbum: {
     alignItems: "center",
-    backgroundColor: "#0f766e",
+    backgroundColor: theme.colors.primary,
     borderRadius: 10,
     height: 20,
     justifyContent: "center",
@@ -4210,8 +4300,8 @@ const styles = StyleSheet.create({
   },
   pickerCheck: {
     alignItems: "center",
-    backgroundColor: "rgba(255, 255, 255, 0.9)",
-    borderColor: "#94a3b8",
+    backgroundColor: theme.colors.overlayLight,
+    borderColor: theme.colors.textFaint,
     borderRadius: 10,
     borderWidth: 1,
     height: 20,
@@ -4222,12 +4312,12 @@ const styles = StyleSheet.create({
     width: 20
   },
   pickerCheckOn: {
-    backgroundColor: "#0f766e",
-    borderColor: "#0f766e"
+    backgroundColor: theme.colors.primary,
+    borderColor: theme.colors.primary
   },
   fab: {
     alignItems: "center",
-    backgroundColor: "#0f766e",
+    backgroundColor: theme.colors.primary,
     borderRadius: 30,
     bottom: 24,
     elevation: 6,
@@ -4235,14 +4325,14 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     position: "absolute",
     right: 20,
-    shadowColor: "#0f766e",
+    shadowColor: theme.colors.primary,
     shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.35,
     shadowRadius: 8,
     width: 60
   },
   viewerBackdrop: {
-    backgroundColor: "rgba(2, 6, 23, 0.96)",
+    backgroundColor: theme.colors.viewerBackdrop,
     flex: 1
   },
   viewerPager: {
@@ -4271,7 +4361,7 @@ const styles = StyleSheet.create({
     top: 16
   },
   viewerTitle: {
-    color: "#ffffff",
+    color: theme.colors.onAccent,
     flex: 1,
     fontSize: 15,
     fontWeight: "700",
@@ -4283,7 +4373,7 @@ const styles = StyleSheet.create({
   },
   viewerIconButton: {
     alignItems: "center",
-    backgroundColor: "rgba(255, 255, 255, 0.15)",
+    backgroundColor: theme.colors.viewerButton,
     borderRadius: 20,
     height: 40,
     justifyContent: "center",
@@ -4303,7 +4393,7 @@ const styles = StyleSheet.create({
     gap: 2
   },
   viewerMeta: {
-    color: "rgba(255, 255, 255, 0.75)",
+    color: theme.colors.viewerMeta,
     fontSize: 12
   },
   viewerHashRow: {
@@ -4313,30 +4403,30 @@ const styles = StyleSheet.create({
     marginTop: 4
   },
   viewerHash: {
-    color: "rgba(255, 255, 255, 0.85)",
+    color: theme.colors.viewerHash,
     fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
     fontSize: 11
   },
   viewerVerifyButton: {
     alignItems: "center",
-    backgroundColor: "rgba(255, 255, 255, 0.15)",
+    backgroundColor: theme.colors.viewerButton,
     borderRadius: 6,
     justifyContent: "center",
     minHeight: 24,
     paddingHorizontal: 8
   },
   viewerVerifyText: {
-    color: "#ffffff",
+    color: theme.colors.onAccent,
     fontSize: 11,
     fontWeight: "700"
   },
   viewerVerifyBad: {
-    color: "#fda4af",
+    color: theme.colors.dangerText,
     fontSize: 11,
     fontWeight: "700"
   },
   viewerCounter: {
-    color: "#ffffff",
+    color: theme.colors.onAccent,
     fontSize: 13,
     fontWeight: "700",
     marginLeft: 12
@@ -4347,7 +4437,7 @@ const styles = StyleSheet.create({
   },
   jobRow: {
     alignItems: "center",
-    borderBottomColor: "#e2e8f0",
+    borderBottomColor: theme.colors.divider,
     borderBottomWidth: 1,
     flexDirection: "row",
     gap: 12,
@@ -4370,7 +4460,7 @@ const styles = StyleSheet.create({
   },
   jobItemRow: {
     alignItems: "center",
-    borderBottomColor: "#e2e8f0",
+    borderBottomColor: theme.colors.divider,
     borderBottomWidth: 1,
     flexDirection: "row",
     gap: 12,
@@ -4382,7 +4472,7 @@ const styles = StyleSheet.create({
     textTransform: "capitalize"
   },
   jobItemError: {
-    color: "#dc2626",
+    color: theme.colors.danger,
     fontSize: 12,
     marginTop: 2
   },
@@ -4402,7 +4492,7 @@ const styles = StyleSheet.create({
     paddingTop: 16
   },
   adminTitle: {
-    color: "#0f172a",
+    color: theme.colors.text,
     fontSize: 24,
     fontWeight: "800"
   },
@@ -4420,7 +4510,7 @@ const styles = StyleSheet.create({
   },
   userRow: {
     alignItems: "center",
-    borderTopColor: "#e2e8f0",
+    borderTopColor: theme.colors.divider,
     borderTopWidth: 1,
     flexDirection: "row",
     justifyContent: "space-between",
@@ -4430,12 +4520,12 @@ const styles = StyleSheet.create({
     gap: 2
   },
   userName: {
-    color: "#0f172a",
+    color: theme.colors.text,
     fontSize: 16,
     fontWeight: "700"
   },
   userRole: {
-    color: "#64748b",
+    color: theme.colors.textMuted,
     fontSize: 13,
     marginTop: 2
   },
@@ -4445,68 +4535,68 @@ const styles = StyleSheet.create({
     gap: 8
   },
   editButton: {
-    borderColor: "#0f766e",
+    borderColor: theme.colors.primary,
     borderRadius: 6,
     borderWidth: 1,
     paddingHorizontal: 14,
     paddingVertical: 8
   },
   editText: {
-    color: "#0f766e",
+    color: theme.colors.primary,
     fontSize: 14,
     fontWeight: "800"
   },
   selfTag: {
-    color: "#0f766e",
+    color: theme.colors.primary,
     fontSize: 14,
     fontWeight: "800"
   },
   deleteButton: {
-    borderColor: "#dc2626",
+    borderColor: theme.colors.danger,
     borderRadius: 6,
     borderWidth: 1,
     paddingHorizontal: 14,
     paddingVertical: 8
   },
   deleteText: {
-    color: "#dc2626",
+    color: theme.colors.danger,
     fontSize: 14,
     fontWeight: "800"
   },
   statusPanel: {
-    backgroundColor: "#ffffff",
-    borderColor: "#d9e2dc",
+    backgroundColor: theme.colors.card,
+    borderColor: theme.colors.border,
     borderRadius: 8,
     borderWidth: 1,
     padding: 18
   },
   panelTitle: {
-    color: "#0f172a",
+    color: theme.colors.text,
     fontSize: 20,
     fontWeight: "800"
   },
   panelBody: {
-    color: "#475569",
+    color: theme.colors.textSecondary,
     fontSize: 15,
     lineHeight: 22,
     marginTop: 8
   },
   role: {
-    color: "#0f766e",
+    color: theme.colors.primary,
     fontSize: 14,
     fontWeight: "800",
     marginTop: 16
   },
   secondaryButton: {
     alignItems: "center",
-    borderColor: "#0f766e",
+    borderColor: theme.colors.primary,
     borderRadius: 8,
     borderWidth: 1,
     minHeight: 52,
     justifyContent: "center"
   },
   secondaryText: {
-    color: "#0f766e",
+    color: theme.colors.primary,
     fontSize: 16,
     fontWeight: "800"
   },
@@ -4517,19 +4607,19 @@ const styles = StyleSheet.create({
     opacity: 0.6
   },
   modalOverlay: {
-    backgroundColor: "rgba(15, 23, 42, 0.55)",
+    backgroundColor: theme.colors.scrim,
     flex: 1,
     justifyContent: "center",
     padding: 24
   },
   modalCard: {
-    backgroundColor: "#ffffff",
+    backgroundColor: theme.colors.card,
     borderRadius: 16,
     gap: 12,
     padding: 20
   },
   modalTitle: {
-    color: "#0f172a",
+    color: theme.colors.text,
     fontSize: 20,
     fontWeight: "800",
     marginBottom: 4
@@ -4541,12 +4631,12 @@ const styles = StyleSheet.create({
     marginTop: 4
   },
   switchLabel: {
-    color: "#334155",
+    color: theme.colors.textSecondary,
     fontSize: 14,
     fontWeight: "700"
   },
   hintText: {
-    color: "#64748b",
+    color: theme.colors.textMuted,
     fontSize: 13
   },
   modalActions: {
@@ -4564,7 +4654,7 @@ const styles = StyleSheet.create({
   },
   dangerButton: {
     alignItems: "center",
-    borderColor: "#dc2626",
+    borderColor: theme.colors.danger,
     borderRadius: 10,
     borderWidth: 1,
     justifyContent: "center",
@@ -4572,12 +4662,12 @@ const styles = StyleSheet.create({
     minHeight: 48
   },
   dangerText: {
-    color: "#dc2626",
+    color: theme.colors.danger,
     fontSize: 15,
     fontWeight: "800"
   },
   roleBadge: {
-    backgroundColor: "#0f766e",
+    backgroundColor: theme.colors.primary,
     borderRadius: 16,
     paddingHorizontal: 12,
     paddingVertical: 6
@@ -4598,13 +4688,13 @@ const styles = StyleSheet.create({
     marginTop: 10
   },
   breadcrumbLink: {
-    color: "#0f766e",
+    color: theme.colors.primary,
     fontSize: 14,
     fontWeight: "700"
   },
   docRow: {
     alignItems: "center",
-    borderTopColor: "#e2e8f0",
+    borderTopColor: theme.colors.divider,
     borderTopWidth: 1,
     flexDirection: "row",
     gap: 10,
@@ -4633,12 +4723,12 @@ const styles = StyleSheet.create({
     paddingVertical: 8
   },
   roleBadgeText: {
-    color: "#ffffff",
+    color: theme.colors.onAccent,
     fontSize: 13,
     fontWeight: "800"
   },
   homeMeta: {
-    color: "#64748b",
+    color: theme.colors.textMuted,
     fontSize: 13,
     marginTop: 12,
     textAlign: "center"
@@ -4650,7 +4740,7 @@ const styles = StyleSheet.create({
   },
   modeButton: {
     alignItems: "center",
-    borderColor: "#cbd5e1",
+    borderColor: theme.colors.borderStrong,
     borderRadius: 8,
     borderWidth: 1,
     flex: 1,
@@ -4659,20 +4749,20 @@ const styles = StyleSheet.create({
     paddingVertical: 12
   },
   modeButtonActive: {
-    backgroundColor: "#0f766e",
-    borderColor: "#0f766e"
+    backgroundColor: theme.colors.primary,
+    borderColor: theme.colors.primary
   },
   modeButtonText: {
-    color: "#334155",
+    color: theme.colors.textSecondary,
     fontSize: 14,
     fontWeight: "700"
   },
   modeButtonTextActive: {
-    color: "#ffffff"
+    color: theme.colors.onAccent
   },
   driveRow: {
     alignItems: "center",
-    borderTopColor: "#e2e8f0",
+    borderTopColor: theme.colors.divider,
     borderTopWidth: 1,
     flexDirection: "row",
     justifyContent: "space-between",
@@ -4685,19 +4775,88 @@ const styles = StyleSheet.create({
     paddingVertical: 4
   },
   driveOnline: {
-    backgroundColor: "#dcfce7"
+    backgroundColor: theme.colors.successSoft
   },
   driveOffline: {
-    backgroundColor: "#fee2e2"
+    backgroundColor: theme.colors.dangerSoft
   },
   driveStatusText: {
     fontSize: 12,
     fontWeight: "800"
   },
   driveStatusTextOnline: {
-    color: "#166534"
+    color: theme.colors.successText
   },
   driveStatusTextOffline: {
-    color: "#b91c1c"
+    color: theme.colors.dangerText
+  },
+  themeGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 12,
+    marginTop: 12
+  },
+  themeCard: {
+    alignItems: "center",
+    backgroundColor: theme.colors.card,
+    borderColor: theme.colors.border,
+    borderRadius: 14,
+    borderWidth: 1,
+    padding: 12,
+    width: "47.5%"
+  },
+  themeCardActive: {
+    borderColor: theme.colors.primary,
+    borderWidth: 1.5
+  },
+  themeSwatch: {
+    borderRadius: 10,
+    height: 64,
+    overflow: "hidden",
+    padding: 8,
+    width: "100%"
+  },
+  themeSwatchCard: {
+    borderRadius: 6,
+    gap: 4,
+    padding: 6,
+    width: "100%"
+  },
+  themeSwatchAccent: {
+    borderRadius: 3,
+    height: 6,
+    width: "60%"
+  },
+  themeSwatchLine: {
+    borderRadius: 2,
+    height: 3,
+    opacity: 0.9,
+    width: "80%"
+  },
+  themeSwatchLineDim: {
+    opacity: 0.5,
+    width: "50%"
+  },
+  themeCardRow: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 6,
+    marginTop: 10,
+    width: "100%"
+  },
+  themeCardText: {
+    flex: 1,
+    gap: 2
+  },
+  themeCardName: {
+    color: theme.colors.text,
+    fontSize: 14,
+    fontWeight: "800"
+  },
+  themeCardDesc: {
+    color: theme.colors.textMuted,
+    fontSize: 11,
+    lineHeight: 15
   }
-});
+  });
+};
