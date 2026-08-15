@@ -13,6 +13,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  DimensionValue,
   GestureResponderEvent,
   Image,
   ImageSourcePropType,
@@ -82,7 +83,15 @@ import {
   uploadFile
 } from "./src/api";
 import { MiniPlayerProvider, MusicScreen, useMiniPlayer } from "./src/music";
-import { clearToken, getSavedToken, saveToken } from "./src/storage";
+import {
+  clearToken,
+  getSavedTileMode,
+  getSavedTileScale,
+  getSavedToken,
+  saveTileMode,
+  saveTileScale,
+  saveToken
+} from "./src/storage";
 import {
   Theme,
   ThemeColors,
@@ -156,6 +165,37 @@ function AppContent() {
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
 
+  // Gallery tile layout is shared between the Gallery (pinch to resize) and
+  // Settings (Normal/Random toggle): Normal keeps a uniform grid, Random mixes
+  // long/big/small tiles. Both persist across restarts.
+  const [tileMode, setTileModeState] = useState<TileMode>("normal");
+  const [tileScale, setTileScaleState] = useState(1);
+
+  useEffect(() => {
+    getSavedTileMode().then((value) => {
+      if (value === "normal" || value === "random") {
+        setTileModeState(value);
+      }
+    });
+    getSavedTileScale().then((value) => {
+      const parsed = parseFloat(value ?? "");
+      if (isFinite(parsed)) {
+        setTileScaleState(clamp(parsed, MIN_TILE_SCALE, MAX_TILE_SCALE));
+      }
+    });
+  }, []);
+
+  function setTileMode(mode: TileMode) {
+    setTileModeState(mode);
+    saveTileMode(mode);
+  }
+
+  function setTileScale(next: number) {
+    const clamped = clamp(next, MIN_TILE_SCALE, MAX_TILE_SCALE);
+    setTileScaleState(clamped);
+    saveTileScale(String(clamped));
+  }
+
   useEffect(() => {
     bootstrap();
   }, []);
@@ -217,7 +257,15 @@ function AppContent() {
         </SafeAreaView>
       ) : mode === "main" && user && token ? (
         <NavigationContainer>
-          <MainTabs user={user} token={token} onLogout={handleLogout} />
+          <MainTabs
+            onLogout={handleLogout}
+            setTileMode={setTileMode}
+            setTileScale={setTileScale}
+            tileMode={tileMode}
+            tileScale={tileScale}
+            token={token}
+            user={user}
+          />
         </NavigationContainer>
       ) : (
         <SafeAreaView style={styles.safeArea}>
@@ -1260,13 +1308,21 @@ function TabIcon({
 }
 
 function MainTabs({
-  user,
+  onLogout,
+  setTileMode,
+  setTileScale,
+  tileMode,
+  tileScale,
   token,
-  onLogout
+  user
 }: {
-  user: AuthUser;
-  token: string;
   onLogout: () => Promise<void>;
+  setTileMode: (mode: TileMode) => void;
+  setTileScale: (scale: number) => void;
+  tileMode: TileMode;
+  tileScale: number;
+  token: string;
+  user: AuthUser;
 }) {
   const { styles } = useThemeStyles(createStyles);
   const { theme } = useTheme();
@@ -1314,7 +1370,13 @@ function MainTabs({
       >
         {() => (
           <ScreenShell>
-            <GalleryScreen user={user} token={token} />
+            <GalleryScreen
+              setTileScale={setTileScale}
+              tileMode={tileMode}
+              tileScale={tileScale}
+              token={token}
+              user={user}
+            />
           </ScreenShell>
         )}
       </Tab.Screen>
@@ -1354,7 +1416,12 @@ function MainTabs({
       >
         {() => (
           <ScreenShell>
-            <SettingsScreen user={user} />
+            <SettingsScreen
+              setTileMode={setTileMode}
+              tileMode={tileMode}
+              token={token}
+              user={user}
+            />
           </ScreenShell>
         )}
       </Tab.Screen>
@@ -1395,13 +1462,68 @@ const GALLERY_FILTERS: {
   label: string;
   icon?: React.ComponentProps<typeof Ionicons>["name"];
 }[] = [
-  { key: "all", label: "All" },
+  { key: "all", label: "All media" },
   { key: "photos", label: "Photos", icon: "image" },
   { key: "videos", label: "Videos", icon: "videocam" },
-  { key: "favorites", label: "Favorites", icon: "star" },
-  { key: "backedup", label: "Backed up", icon: "cloud-done" },
-  { key: "pending", label: "Pending", icon: "cloud-upload" }
+  { key: "favorites", label: "Favorites", icon: "star" }
 ];
+
+type TileMode = "normal" | "random";
+
+// Tile sizing is driven by two settings: a Normal/Random mode toggle (in
+// Settings) and a continuous scale changed by pinching the gallery grid.
+const MIN_TILE_SCALE = 0.6;
+const MAX_TILE_SCALE = 1.6;
+
+// tileSeed hashes an id so the "random" tile layout stays stable across
+// re-renders (each tile keeps its size instead of shuffling on refresh).
+function tileSeed(value: string | number) {
+  const str = String(value);
+  let hash = 0;
+  for (let i = 0; i < str.length; i++) {
+    hash = (hash * 31 + str.charCodeAt(i)) | 0;
+  }
+  return hash >>> 0;
+}
+
+// scaleToTileWidth converts a pinch scale to a cell width percentage: 0.6 →
+// three per row, 1.0 → two per row, 1.6 → one per row.
+function scaleToTileWidth(scale: number): number {
+  if (scale <= 1) {
+    // 0.6 → 31.5%, 1.0 → 48% (three per row down to two per row).
+    return 31.5 + ((scale - MIN_TILE_SCALE) / (1 - MIN_TILE_SCALE)) * (48 - 31.5);
+  }
+  // 1.0 → 48%, 1.6 → 100% (two per row up to a single column).
+  return 48 + ((scale - 1) / (MAX_TILE_SCALE - 1)) * 52;
+}
+
+// tileLayoutFor maps the tile mode + pinch scale to a cell width and aspect
+// ratio. Random mode mixes full-width, half-width and third-width tiles with
+// varied heights so some photos render long/big and others small; Normal mode
+// keeps a uniform grid whose size follows the pinch scale.
+function tileLayoutFor(
+  mode: TileMode,
+  scale: number,
+  seed: string | number,
+  index: number
+): { width: DimensionValue; aspectRatio: number } {
+  if (mode === "random") {
+    const patterns: { width: number; aspectRatio: number }[] = [
+      { width: 100, aspectRatio: 0.8 }, // long / big
+      { width: 48, aspectRatio: 1.15 },
+      { width: 31.5, aspectRatio: 1.35 },
+      { width: 48, aspectRatio: 0.9 },
+      { width: 31.5, aspectRatio: 1 },
+      { width: 100, aspectRatio: 1.0 },
+      { width: 48, aspectRatio: 1.25 },
+      { width: 31.5, aspectRatio: 0.85 }
+    ];
+    const pattern = patterns[tileSeed(seed) % patterns.length];
+    const scaled = Math.min(100, pattern.width * scale);
+    return { width: `${scaled}%`, aspectRatio: pattern.aspectRatio };
+  }
+  return { width: `${scaleToTileWidth(scale)}%`, aspectRatio: 1 };
+}
 
 // readableLocalUri resolves a media-library asset to a URI the app can actually
 // open and display. getAssetsAsync returns ph:// (iOS) or file:// MediaStore
@@ -1545,7 +1667,19 @@ function documentKind(file: BackedUpFile): {
   return { label: "File", icon: "document" };
 }
 
-function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
+function GalleryScreen({
+  setTileScale,
+  tileMode,
+  tileScale,
+  token,
+  user
+}: {
+  setTileScale: (scale: number) => void;
+  tileMode: TileMode;
+  tileScale: number;
+  token: string;
+  user: AuthUser;
+}) {
   const { styles, theme } = useThemeStyles(createStyles);
   const [serverFiles, setServerFiles] = useState<BackedUpFile[]>([]);
   const [localPhotos, setLocalPhotos] = useState<LocalPhoto[]>([]);
@@ -1575,6 +1709,60 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
   const [viewingAlbumId, setViewingAlbumId] = useState<number | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [filter, setFilter] = useState<GalleryFilter>("all");
+
+  // pinchResponder turns a two-finger pinch on the grid into a gradual tile
+  // resize: spreading fingers grows tiles, pinching shrinks them. It only
+  // claims the gesture when two fingers are down so single-finger scroll and
+  // tap still work normally.
+  const pinchStart = useRef<{ distance: number; scale: number } | null>(null);
+  const pinchResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onMoveShouldSetPanResponder: (_, gesture) => gesture.numberActiveTouches === 2,
+        onPanResponderGrant: (event) => {
+          const touches = event.nativeEvent.touches;
+          if (touches.length < 2) {
+            return;
+          }
+          pinchStart.current = {
+            distance: Math.hypot(
+              touches[0].pageX - touches[1].pageX,
+              touches[0].pageY - touches[1].pageY
+            ),
+            scale: pinchScaleRef.current
+          };
+        },
+        onPanResponderMove: (event) => {
+          const start = pinchStart.current;
+          const touches = event.nativeEvent.touches;
+          if (!start || touches.length < 2) {
+            return;
+          }
+          const distance = Math.hypot(
+            touches[0].pageX - touches[1].pageX,
+            touches[0].pageY - touches[1].pageY
+          );
+          if (start.distance > 0) {
+            setTileScale(start.scale * (distance / start.distance));
+          }
+        },
+        onPanResponderRelease: () => {
+          pinchStart.current = null;
+        },
+        onPanResponderTerminate: () => {
+          pinchStart.current = null;
+        }
+      }),
+    // tileScale is read from a ref-compatible closure value: the responder is
+    // created once and always starts from the latest scale via the ref below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+  // Keep the pinch baseline in sync with the current scale without recreating
+  // the responder on every render.
+  const pinchScaleRef = useRef(tileScale);
+  pinchScaleRef.current = tileScale;
+
   const [selecting, setSelecting] = useState(false);
   const [selectedServer, setSelectedServer] = useState<Set<number>>(new Set());
   const [selectedLocal, setSelectedLocal] = useState<Set<string>>(new Set());
@@ -2289,12 +2477,46 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
           </>
         ) : (
           <>
-            <View>
-              <Text style={styles.adminTitle}>Gallery</Text>
-              <Text style={styles.gallerySubtitle}>
-                {serverMedia.length} {serverMedia.length === 1 ? "photo" : "photos"} ·{" "}
-                {formatBytes(totalBytes)} used
-              </Text>
+            <View style={styles.galleryTitleRow}>
+              <View>
+                <Text style={styles.adminTitle}>Gallery</Text>
+                <Text style={styles.gallerySubtitle}>
+                  {serverMedia.length} {serverMedia.length === 1 ? "photo" : "photos"} ·{" "}
+                  {formatBytes(totalBytes)} used
+                </Text>
+              </View>
+              {!protectionLoading && protection ? (
+                <Pressable
+                  accessibilityLabel={
+                    bannerOk
+                      ? "Everything backed up"
+                      : bannerPending
+                        ? "Back up pending photos"
+                        : "Some files need attention"
+                  }
+                  accessibilityRole="button"
+                  disabled={syncingNow || bannerOk}
+                  onPress={backupPendingNow}
+                  style={({ pressed }) => [styles.backupStatusBadge, pressed && styles.pressed]}
+                >
+                  <Ionicons
+                    color={
+                      bannerOk ? theme.colors.success : bannerPending ? theme.colors.warning : theme.colors.danger
+                    }
+                    name={
+                      bannerOk
+                        ? "checkmark-circle"
+                        : bannerPending
+                          ? "cloud-upload"
+                          : "alert-circle"
+                    }
+                    size={20}
+                  />
+                  {bannerPending ? (
+                    <Text style={styles.backupStatusCount}>{localPending.length}</Text>
+                  ) : null}
+                </Pressable>
+              ) : null}
             </View>
             <View style={styles.galleryTabs}>
               {["Photos", "Albums"].map((label, index) => (
@@ -2362,49 +2584,6 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
               </View>
             ) : null}
 
-            {!protectionLoading && protection ? (
-              <View
-                style={[
-                  styles.backupBanner,
-                  bannerOk ? styles.backupBannerOk : styles.backupBannerWarn
-                ]}
-              >
-                <Ionicons
-                  color={bannerOk ? theme.colors.success : theme.colors.warning}
-                  name={
-                    bannerOk
-                      ? "checkmark-circle"
-                      : bannerPending
-                        ? "cloud-upload"
-                        : "alert-circle"
-                  }
-                  size={16}
-                />
-                <Text style={styles.backupBannerText}>
-                  {bannerOk
-                    ? "Everything backed up"
-                    : bannerPending
-                      ? `${localPending.length} ${localPending.length === 1 ? "photo" : "photos"} waiting for backup`
-                      : `${protection.unprotectedFiles} ${protection.unprotectedFiles === 1 ? "file" : "files"} need attention`}
-                </Text>
-                {bannerPending ? (
-                  <Pressable
-                    disabled={syncingNow}
-                    onPress={backupPendingNow}
-                    style={({ pressed }) => [
-                      styles.backupBannerButton,
-                      pressed && styles.pressed,
-                      syncingNow && styles.disabled
-                    ]}
-                  >
-                    <Text style={styles.backupBannerButtonText}>
-                      {syncingNow ? "Syncing…" : "Backup now"}
-                    </Text>
-                  </Pressable>
-                ) : null}
-              </View>
-            ) : null}
-
         <View style={styles.searchRow}>
           <View style={styles.searchBox}>
             <Ionicons name="search" color={theme.colors.textFaint} size={16} />
@@ -2455,6 +2634,13 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
           </ScrollView>
         </View>
 
+        <View style={styles.pinchHint}>
+          <Ionicons name="contract-outline" color={theme.colors.textFaint} size={12} />
+          <Text style={styles.pinchHintText}>
+            Pinch the grid to resize tiles · {tileMode === "random" ? "Random layout" : "Normal grid"}
+          </Text>
+        </View>
+
         {loading ? (
           <View style={styles.galleryState}>
             <ActivityIndicator color={theme.colors.primary} />
@@ -2481,8 +2667,10 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                       {section.files.length} {section.files.length === 1 ? "photo" : "photos"}
                     </Text>
                   </View>
-                  <View style={styles.photoGrid}>
-                    {section.files.map((file, index) => (
+                  <View {...pinchResponder.panHandlers} style={styles.photoGrid}>
+                    {section.files.map((file, index) => {
+                      const layout = tileLayoutFor(tileMode, tileScale, file.id, index);
+                      return (
                       <Pressable
                         key={`server-${file.id}`}
                         onLongPress={() => {
@@ -2496,15 +2684,14 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                         onPress={() =>
                           selecting ? toggleServerSelected(file.id) : openServerPhoto(file)
                         }
-                        style={({ pressed }) => [styles.photoCell, pressed && styles.pressed]}
+                        style={({ pressed }) => [
+                          styles.photoCell,
+                          { width: layout.width },
+                          pressed && styles.pressed
+                        ]}
                       >
                         {isVideo(file) ? (
-                          <View
-                            style={[
-                              styles.videoTile,
-                              { aspectRatio: index % 2 === 0 ? 0.92 : 1.1 }
-                            ]}
-                          >
+                          <View style={[styles.videoTile, { aspectRatio: layout.aspectRatio }]}>
                             <Ionicons name="videocam" color={theme.colors.textFaint} size={28} />
                             <View style={styles.videoPlayBadge}>
                               <Ionicons name="play" color={theme.colors.onImage} size={14} />
@@ -2512,7 +2699,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                           </View>
                         ) : (
                           <PhotoThumb
-                            aspectRatio={index % 2 === 0 ? 0.92 : 1.1}
+                            aspectRatio={layout.aspectRatio}
                             source={serverThumbSource(file)}
                           />
                         )}
@@ -2542,7 +2729,8 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                           </View>
                         ) : null}
                       </Pressable>
-                    ))}
+                      );
+                    })}
                   </View>
                 </View>
               )
@@ -2556,8 +2744,10 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                     {visibleLocalPhotos.length === 1 ? "photo" : "photos"} pending
                   </Text>
                 </View>
-                <View style={styles.photoGrid}>
-                  {visibleLocalPhotos.map((photo, index) => (
+                <View {...pinchResponder.panHandlers} style={styles.photoGrid}>
+                  {visibleLocalPhotos.map((photo, index) => {
+                    const layout = tileLayoutFor(tileMode, tileScale, photo.assetId, index);
+                    return (
                     <Pressable
                       key={`local-${photo.assetId}`}
                       onLongPress={() => {
@@ -2571,10 +2761,14 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                       onPress={() =>
                         selecting ? toggleLocalSelected(photo.uri) : openLocalPhoto(photo)
                       }
-                      style={({ pressed }) => [styles.photoCell, pressed && styles.pressed]}
+                      style={({ pressed }) => [
+                        styles.photoCell,
+                        { width: layout.width },
+                        pressed && styles.pressed
+                      ]}
                     >
                       <PhotoThumb
-                        aspectRatio={index % 2 === 0 ? 0.92 : 1.1}
+                        aspectRatio={layout.aspectRatio}
                         source={{ uri: photo.displayUri ?? photo.uri }}
                       />
                       <Pressable
@@ -2605,7 +2799,8 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                         </View>
                       ) : null}
                     </Pressable>
-                  ))}
+                    );
+                  })}
                 </View>
               </View>
             ) : null}
@@ -3905,6 +4100,43 @@ function DocumentsScreen({ user, token }: { user: AuthUser; token: string }) {
             </Text>
           </View>
           <Pressable
+            accessibilityLabel={file.favorite ? "Remove favorite" : "Favorite"}
+            onPress={() => toggleFavorite(file)}
+            style={({ pressed }) => [styles.docActionButton, pressed && styles.pressed]}
+          >
+            <Ionicons
+              color={file.favorite ? theme.colors.warning : theme.colors.textFaint}
+              name={file.favorite ? "star" : "star-outline"}
+              size={17}
+            />
+          </Pressable>
+          <Pressable
+            accessibilityLabel="Download"
+            disabled={downloadingId === file.id}
+            onPress={() => downloadDocument(file)}
+            style={({ pressed }) => [styles.docActionButton, pressed && styles.pressed]}
+          >
+            {downloadingId === file.id ? (
+              <ActivityIndicator color={theme.colors.primary} size="small" />
+            ) : (
+              <Ionicons color={theme.colors.textFaint} name="download-outline" size={17} />
+            )}
+          </Pressable>
+          <Pressable
+            accessibilityLabel="Rename"
+            onPress={() => startRename({ kind: "file", file })}
+            style={({ pressed }) => [styles.docActionButton, pressed && styles.pressed]}
+          >
+            <Ionicons color={theme.colors.textFaint} name="pencil" size={17} />
+          </Pressable>
+          <Pressable
+            accessibilityLabel="Delete"
+            onPress={() => confirmDeleteDocument(file)}
+            style={({ pressed }) => [styles.docActionButton, pressed && styles.pressed]}
+          >
+            <Ionicons color={theme.colors.danger} name="trash-outline" size={17} />
+          </Pressable>
+          <Pressable
             onPress={() => showDocumentMenu(file)}
             style={({ pressed }) => [styles.moreButton, pressed && styles.pressed]}
           >
@@ -4219,12 +4451,24 @@ function sanitizeFileName(name: string) {
 }
 
 
-function SettingsScreen({ user }: { user: AuthUser }) {
+function SettingsScreen({
+  setTileMode,
+  tileMode,
+  token,
+  user
+}: {
+  setTileMode: (mode: TileMode) => void;
+  tileMode: TileMode;
+  token: string;
+  user: AuthUser;
+}) {
   const { styles, theme } = useThemeStyles(createStyles);
   const { themeName, setThemeName } = useTheme();
   const [settings, setSettings] = useState<SyncSettings>(DEFAULT_SYNC_SETTINGS);
   const [savingSettings, setSavingSettings] = useState(false);
   const [lastSyncLabel, setLastSyncLabel] = useState<string | null>(null);
+  const [storageUsed, setStorageUsed] = useState(0);
+  const [storageLoading, setStorageLoading] = useState(true);
 
   useEffect(() => {
     loadSyncSettings()
@@ -4241,6 +4485,20 @@ function SettingsScreen({ user }: { user: AuthUser }) {
         Alert.alert("Could not load settings", error instanceof Error ? error.message : "Try again.")
       );
   }, []);
+
+  // Storage summary: the quota comes from the account, the used bytes from the
+  // real file list so the card shows actual consumption.
+  useEffect(() => {
+    listFiles(token)
+      .then((response) => {
+        const files = response.files ?? [];
+        setStorageUsed(files.reduce((sum, file) => sum + file.size, 0));
+      })
+      .catch(() => {
+        // Storage stays 0 when the server is unreachable; the card hides the bar.
+      })
+      .finally(() => setStorageLoading(false));
+  }, [token]);
 
   async function saveSettings() {
     setSavingSettings(true);
@@ -4265,11 +4523,57 @@ function SettingsScreen({ user }: { user: AuthUser }) {
         </View>
 
         <View style={styles.statusPanel}>
-          <Text style={styles.panelTitle}>Account</Text>
-          <Text style={styles.panelBody}>Username: {user.username}</Text>
-          <Text style={styles.panelBody}>Role: {user.isAdmin ? "Admin" : "Standard"}</Text>
-          <Text style={styles.panelBody}>
-            Storage quota: {user.storageQuotaMB > 0 ? `${user.storageQuotaMB} MB` : "Unlimited"}
+          <View style={styles.settingsHeaderRow}>
+            <View>
+              <Text style={styles.panelTitle}>Account</Text>
+              <Text style={styles.panelBody}>
+                {user.username} · {user.isAdmin ? "Admin" : "Standard"}
+              </Text>
+            </View>
+            <View style={styles.accountBadge}>
+              <Ionicons
+                color={user.isAdmin ? theme.colors.primary : theme.colors.success}
+                name={user.isAdmin ? "shield-checkmark" : "person-circle"}
+                size={14}
+              />
+              <Text style={styles.accountBadgeText}>{user.isAdmin ? "Admin" : "Standard"}</Text>
+            </View>
+          </View>
+        </View>
+
+        <View style={styles.statusPanel}>
+          <View style={styles.settingsHeaderRow}>
+            <View>
+              <Text style={styles.panelTitle}>Storage</Text>
+              <Text style={styles.panelBody}>
+                {user.storageQuotaMB > 0 ? `${user.storageQuotaMB} MB quota` : "Unlimited quota"}
+              </Text>
+            </View>
+            {!storageLoading ? (
+              <Text style={styles.storagePercent}>
+                {formatBytes(storageUsed)}
+              </Text>
+            ) : null}
+          </View>
+          {!storageLoading && user.storageQuotaMB > 0 ? (
+            <View style={styles.storageBarTrack}>
+              <View
+                style={[
+                  styles.storageBarFill,
+                  {
+                    width: `${Math.min(
+                      (storageUsed / (user.storageQuotaMB * 1024 * 1024)) * 100,
+                      100
+                    )}%`
+                  }
+                ]}
+              />
+            </View>
+          ) : null}
+          <Text style={styles.storageCaption}>
+            {formatBytes(storageUsed)} used{user.storageQuotaMB > 0
+              ? ` of ${formatBytes(user.storageQuotaMB * 1024 * 1024)}`
+              : " · unlimited quota"}
           </Text>
         </View>
 
@@ -4312,7 +4616,7 @@ function SettingsScreen({ user }: { user: AuthUser }) {
                   <View style={styles.themeCardRow}>
                     <View style={styles.themeCardText}>
                       <Text style={styles.themeCardName}>{item.label}</Text>
-                      <Text numberOfLines={2} style={styles.themeCardDesc}>
+                      <Text numberOfLines={1} style={styles.themeCardDesc}>
                         {item.description}
                       </Text>
                     </View>
@@ -4320,7 +4624,7 @@ function SettingsScreen({ user }: { user: AuthUser }) {
                       <Ionicons
                         color={theme.colors.primary}
                         name="checkmark-circle"
-                        size={20}
+                        size={18}
                       />
                     ) : null}
                   </View>
@@ -4331,12 +4635,39 @@ function SettingsScreen({ user }: { user: AuthUser }) {
         </View>
 
         <View style={styles.statusPanel}>
+          <Text style={styles.panelTitle}>Gallery</Text>
+          <Text style={styles.panelBody}>
+            Tiles can be a uniform grid or a random mix of long, big and small tiles. Either way,
+            pinch the grid in the Gallery to resize them.
+          </Text>
+          <View style={styles.switchRow}>
+            <View style={styles.switchLabelWrap}>
+              <Text style={styles.switchLabel}>Random tile sizes</Text>
+              <Text style={styles.switchHint}>
+                Mix long, big and small tiles instead of a uniform grid
+              </Text>
+            </View>
+            <Switch
+              onValueChange={(enabled) => setTileMode(enabled ? "random" : "normal")}
+              thumbColor={tileMode === "random" ? theme.colors.primary : theme.colors.switchOff}
+              trackColor={{ false: theme.colors.switchOff, true: theme.colors.switchOn }}
+              value={tileMode === "random"}
+            />
+          </View>
+        </View>
+
+        <View style={styles.statusPanel}>
           <Text style={styles.panelTitle}>System</Text>
           <Text style={styles.panelBody}>
             Automatic sync backs up not-yet-backed-up photos on a schedule while the app is open.
           </Text>
           <View style={styles.switchRow}>
-            <Text style={styles.switchLabel}>Automatic sync</Text>
+            <View style={styles.switchLabelWrap}>
+              <Text style={styles.switchLabel}>Automatic sync</Text>
+              <Text style={styles.switchHint}>
+                Back up new photos automatically
+              </Text>
+            </View>
             <Switch
               onValueChange={(enabled) => setSettings((prev) => ({ ...prev, enabled }))}
               thumbColor={settings.enabled ? theme.colors.primary : theme.colors.switchOff}
@@ -4416,10 +4747,26 @@ function AdminScreen({
   const [drives, setDrives] = useState<DrivesResult | null>(null);
   const [drivesLoading, setDrivesLoading] = useState(true);
   const [savingMode, setSavingMode] = useState(false);
+  const [userUsage, setUserUsage] = useState<Record<number, number>>({});
+  const [totalStorage, setTotalStorage] = useState(0);
 
   async function refresh() {
     const response = await listUsers(token);
     setUsers(response.users);
+  }
+
+  // Per-user usage powers the storage bars next to each account: every file
+  // carries its owner's userId, so a single listFiles call is enough.
+  async function loadUsage() {
+    const response = await listFiles(token);
+    const usage: Record<number, number> = {};
+    let total = 0;
+    for (const file of response.files ?? []) {
+      usage[file.userId] = (usage[file.userId] ?? 0) + file.size;
+      total += file.size;
+    }
+    setUserUsage(usage);
+    setTotalStorage(total);
   }
 
   useEffect(() => {
@@ -4434,7 +4781,26 @@ function AdminScreen({
         Alert.alert("Could not load storage", error instanceof Error ? error.message : "Try again.")
       )
       .finally(() => setDrivesLoading(false));
+    loadUsage().catch(() => {
+      // Usage stays empty when the file list is unavailable; bars just hide.
+    });
   }, [token]);
+
+  // Changing storage mode can affect how existing files are laid out, so it
+  // always requires an explicit confirmation first.
+  function confirmChangeMode(mode: string) {
+    const isMirror = mode === "mirror";
+    Alert.alert(
+      isMirror ? "Switch to Mirror?" : "Switch to Independent?",
+      isMirror
+        ? "Mirror (RAID 1) duplicates every file onto each drive for redundancy, but uses more capacity. Existing files are re-laid out by the background worker."
+        : "Independent (JBOD) spreads files across drives for maximum capacity, but offers no redundancy if a drive fails.",
+      [
+        { text: "Cancel", style: "cancel" },
+        { text: "Switch", onPress: () => changeMode(mode) }
+      ]
+    );
+  }
 
   async function changeMode(mode: string) {
     setSavingMode(true);
@@ -4465,6 +4831,21 @@ function AdminScreen({
     } finally {
       setCreating(false);
     }
+  }
+
+  // showUserMenu keeps destructive actions out of the row: Delete and Reset
+  // data live behind the overflow menu so an accidental tap is unlikely.
+  function showUserMenu(user: AuthUser) {
+    Alert.alert(user.username, undefined, [
+      { text: "Edit", onPress: () => openEdit(user) },
+      { text: "Reset data", onPress: () => confirmResetData(user) },
+      {
+        text: "Delete",
+        style: "destructive",
+        onPress: () => confirmDelete(user)
+      },
+      { text: "Cancel", style: "cancel" }
+    ]);
   }
 
   function confirmDelete(user: AuthUser) {
@@ -4566,41 +4947,26 @@ function AdminScreen({
       style={styles.adminWrap}
     >
       <View style={styles.adminHeader}>
-        <Text style={styles.adminTitle}>Manage Users</Text>
+        <Text style={styles.adminTitle}>Admin</Text>
         <Text style={styles.subtitle}>Signed in as {currentUser.username}</Text>
       </View>
 
       <ScrollView style={styles.adminScroll} contentContainerStyle={styles.adminScrollContent}>
-        <View style={styles.statusPanel}>
-          <Text style={styles.panelTitle}>Create user</Text>
-          <Text style={styles.panelBody}>Add a non-admin account that can sign in to this backup device.</Text>
-
-          <Text style={styles.label}>Username</Text>
-          <TextInput
-            autoCapitalize="none"
-            autoCorrect={false}
-            onChangeText={setUsername}
-            placeholder="e.g. priya"
-            style={styles.input}
-            value={username}
-          />
-
-          <Text style={styles.label}>Password</Text>
-          <TextInput
-            onChangeText={setPassword}
-            placeholder="At least 8 characters"
-            secureTextEntry
-            style={styles.input}
-            value={password}
-          />
-
-          <Pressable
-            disabled={creating}
-            onPress={createUser}
-            style={({ pressed }) => [styles.primaryButton, pressed && styles.pressed, creating && styles.disabled]}
-          >
-            <Text style={styles.primaryText}>{creating ? "Creating..." : "Create User"}</Text>
-          </Pressable>
+        <View style={styles.adminSummary}>
+          <View style={styles.adminSummaryStat}>
+            <Text style={styles.adminSummaryValue}>{users.length}</Text>
+            <Text style={styles.adminSummaryLabel}>Users</Text>
+          </View>
+          <View style={styles.adminSummaryStat}>
+            <Text style={styles.adminSummaryValue}>{formatBytes(totalStorage)}</Text>
+            <Text style={styles.adminSummaryLabel}>Stored</Text>
+          </View>
+          <View style={styles.adminSummaryStat}>
+            <Text style={styles.adminSummaryValue}>
+              {drives ? `${drives.drives.filter((d) => d.online).length}/${drives.drives.length}` : "—"}
+            </Text>
+            <Text style={styles.adminSummaryLabel}>Drives online</Text>
+          </View>
         </View>
 
         <View style={styles.statusPanel}>
@@ -4621,7 +4987,7 @@ function AdminScreen({
                     <Pressable
                       disabled={savingMode || active}
                       key={mode}
-                      onPress={() => changeMode(mode)}
+                      onPress={() => confirmChangeMode(mode)}
                       style={({ pressed }) => [
                         styles.modeButton,
                         active && styles.modeButtonActive,
@@ -4630,12 +4996,40 @@ function AdminScreen({
                       ]}
                     >
                       <Text style={[styles.modeButtonText, active && styles.modeButtonTextActive]}>
-                        {mode === "mirror" ? "Mirror (RAID 1)" : "Independent (JBOD)"}
+                        {mode === "mirror" ? "Mirror" : "Independent"}
                       </Text>
                     </Pressable>
                   );
                 })}
               </View>
+              <View style={styles.raidExplain}>
+                <Text style={styles.raidExplainTitle}>
+                  {drives.mode === "mirror" ? "Mirror" : "Independent"}
+                </Text>
+                {drives.mode === "mirror" ? (
+                  <>
+                    <Text style={styles.raidExplainLine}>
+                      ✓ Data duplicated across every drive — better redundancy
+                    </Text>
+                    <Text style={styles.raidExplainLine}>
+                      − Less usable capacity
+                    </Text>
+                  </>
+                ) : (
+                  <>
+                    <Text style={styles.raidExplainLine}>
+                      ✓ Drives used separately — maximum capacity
+                    </Text>
+                    <Text style={styles.raidExplainLine}>
+                      − No redundancy if a drive fails
+                    </Text>
+                  </>
+                )}
+              </View>
+              <Text style={styles.raidWarning}>
+                ⚠ Changing storage mode may affect how existing files are stored. A confirmation is
+                required before the change is applied.
+              </Text>
               {drives.drives.map((drive) => (
                 <View key={drive.id} style={styles.driveRow}>
                   <View style={styles.userInfo}>
@@ -4672,43 +5066,95 @@ function AdminScreen({
           ) : users.length === 0 ? (
             <Text style={styles.panelBody}>No users yet.</Text>
           ) : (
-            users.map((user) => (
-              <View key={user.id} style={styles.userRow}>
-                <View style={styles.userInfo}>
-                  <Text style={styles.userName}>{user.username}</Text>
-                  <Text style={styles.userRole}>
-                    {user.isAdmin ? "Admin" : "Standard"} ·{" "}
-                    {user.storageQuotaMB > 0 ? `${user.storageQuotaMB} MB` : "Unlimited storage"}
-                  </Text>
-                </View>
-                <View style={styles.userActions}>
-                  <Pressable
-                    onPress={() => openEdit(user)}
-                    style={({ pressed }) => [styles.editButton, pressed && styles.pressed]}
-                  >
-                    <Text style={styles.editText}>Edit</Text>
-                  </Pressable>
-                  {user.id === currentUser.id ? (
-                    <Text style={styles.selfTag}>You</Text>
-                  ) : (
+            users.map((user) => {
+              const used = userUsage[user.id] ?? 0;
+              const quota = user.storageQuotaMB > 0 ? user.storageQuotaMB * 1024 * 1024 : 0;
+              const usedFraction = quota > 0 ? Math.min(used / quota, 1) : 0;
+              const isSelf = user.id === currentUser.id;
+              return (
+                <View key={user.id} style={styles.userRow}>
+                  <View style={styles.userInfo}>
+                    <View style={styles.userNameRow}>
+                      <Text style={styles.userName}>{user.username}</Text>
+                      {isSelf ? (
+                        <View style={styles.youBadge}>
+                          <Text style={styles.youBadgeText}>YOU</Text>
+                        </View>
+                      ) : null}
+                    </View>
+                    <Text style={styles.userRole}>
+                      {user.isAdmin ? "Admin" : "Standard"} ·{" "}
+                      {quota > 0 ? `${formatBytes(quota)} quota` : "Unlimited"}
+                    </Text>
+                    {quota > 0 ? (
+                      <View style={styles.userUsageRow}>
+                        <View style={styles.userUsageTrack}>
+                          <View
+                            style={[
+                              styles.userUsageFill,
+                              { width: `${Math.max(usedFraction * 100, used > 0 ? 2 : 0)}%` }
+                            ]}
+                          />
+                        </View>
+                        <Text style={styles.userUsageText}>
+                          {formatBytes(used)} / {formatBytes(quota)}
+                        </Text>
+                      </View>
+                    ) : used > 0 ? (
+                      <Text style={styles.userUsageText}>{formatBytes(used)} used</Text>
+                    ) : null}
+                  </View>
+                  <View style={styles.userActions}>
                     <Pressable
-                      disabled={deletingId === user.id}
-                      onPress={() => confirmDelete(user)}
-                      style={({ pressed }) => [
-                        styles.deleteButton,
-                        pressed && styles.pressed,
-                        deletingId === user.id && styles.disabled
-                      ]}
+                      onPress={() => openEdit(user)}
+                      style={({ pressed }) => [styles.editButton, pressed && styles.pressed]}
                     >
-                      <Text style={styles.deleteText}>
-                        {deletingId === user.id ? "Deleting..." : "Delete"}
-                      </Text>
+                      <Text style={styles.editText}>Edit</Text>
                     </Pressable>
-                  )}
+                    <Pressable
+                      accessibilityLabel={`More actions for ${user.username}`}
+                      onPress={() => showUserMenu(user)}
+                      style={({ pressed }) => [styles.moreButton, pressed && styles.pressed]}
+                    >
+                      <Ionicons name="ellipsis-horizontal" color={theme.colors.textMuted} size={18} />
+                    </Pressable>
+                  </View>
                 </View>
-              </View>
-            ))
+              );
+            })
           )}
+        </View>
+
+        <View style={styles.statusPanel}>
+          <Text style={styles.panelTitle}>Create user</Text>
+          <Text style={styles.panelBody}>Add a non-admin account that can sign in to this backup device.</Text>
+
+          <Text style={styles.label}>Username</Text>
+          <TextInput
+            autoCapitalize="none"
+            autoCorrect={false}
+            onChangeText={setUsername}
+            placeholder="e.g. priya"
+            style={styles.input}
+            value={username}
+          />
+
+          <Text style={styles.label}>Password</Text>
+          <TextInput
+            onChangeText={setPassword}
+            placeholder="At least 8 characters"
+            secureTextEntry
+            style={styles.input}
+            value={password}
+          />
+
+          <Pressable
+            disabled={creating}
+            onPress={createUser}
+            style={({ pressed }) => [styles.primaryButton, pressed && styles.pressed, creating && styles.disabled]}
+          >
+            <Text style={styles.primaryText}>{creating ? "Creating..." : "Create User"}</Text>
+          </Pressable>
         </View>
       </ScrollView>
 
@@ -5009,10 +5455,28 @@ const createStyles = (theme: Theme) => {
     flexDirection: "row",
     justifyContent: "space-between"
   },
+  galleryTitleRow: {
+    alignItems: "center",
+    flexDirection: "row",
+    justifyContent: "space-between",
+    width: "100%"
+  },
   gallerySubtitle: {
     color: theme.colors.textSecondary,
     fontSize: 14,
     marginTop: 2
+  },
+  backupStatusBadge: {
+    alignItems: "center",
+    borderRadius: 16,
+    flexDirection: "row",
+    gap: 4,
+    padding: 6
+  },
+  backupStatusCount: {
+    color: theme.colors.warning,
+    fontSize: 13,
+    fontWeight: "800"
   },
   tabShell: {
     flex: 1
@@ -5595,6 +6059,17 @@ const createStyles = (theme: Theme) => {
   searchRow: {
     gap: 10,
     marginBottom: 12
+  },
+  pinchHint: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 5,
+    marginBottom: 12
+  },
+  pinchHintText: {
+    color: theme.colors.textFaint,
+    fontSize: 12,
+    fontWeight: "600"
   },
   searchBox: {
     alignItems: "center",
@@ -6248,6 +6723,53 @@ const createStyles = (theme: Theme) => {
   userLoading: {
     marginTop: 12
   },
+  adminSummary: {
+    flexDirection: "row",
+    gap: 10
+  },
+  adminSummaryStat: {
+    alignItems: "center",
+    backgroundColor: theme.colors.card,
+    borderColor: theme.colors.border,
+    borderRadius: 14,
+    borderWidth: 1,
+    flex: 1,
+    paddingVertical: 14
+  },
+  adminSummaryValue: {
+    color: theme.colors.text,
+    fontSize: 17,
+    fontWeight: "800"
+  },
+  adminSummaryLabel: {
+    color: theme.colors.textMuted,
+    fontSize: 11,
+    fontWeight: "700",
+    marginTop: 2
+  },
+  raidExplain: {
+    backgroundColor: theme.colors.primarySoft,
+    borderRadius: 10,
+    gap: 3,
+    marginTop: 10,
+    padding: 10
+  },
+  raidExplainTitle: {
+    color: theme.colors.primary,
+    fontSize: 13,
+    fontWeight: "800",
+    marginBottom: 2
+  },
+  raidExplainLine: {
+    color: theme.colors.text,
+    fontSize: 12
+  },
+  raidWarning: {
+    color: theme.colors.warning,
+    fontSize: 12,
+    fontWeight: "600",
+    marginTop: 10
+  },
   userRow: {
     alignItems: "center",
     borderTopColor: theme.colors.divider,
@@ -6257,17 +6779,61 @@ const createStyles = (theme: Theme) => {
     paddingVertical: 12
   },
   userInfo: {
-    gap: 2
+    flex: 1,
+    gap: 2,
+    minWidth: 0,
+    paddingRight: 10
+  },
+  userNameRow: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 8
   },
   userName: {
     color: theme.colors.text,
     fontSize: 16,
     fontWeight: "700"
   },
+  youBadge: {
+    backgroundColor: theme.colors.primarySoft,
+    borderRadius: 8,
+    paddingHorizontal: 7,
+    paddingVertical: 2
+  },
+  youBadgeText: {
+    color: theme.colors.primary,
+    fontSize: 10,
+    fontWeight: "900",
+    letterSpacing: 0.5
+  },
   userRole: {
     color: theme.colors.textMuted,
     fontSize: 13,
     marginTop: 2
+  },
+  userUsageRow: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 8,
+    marginTop: 6
+  },
+  userUsageTrack: {
+    backgroundColor: theme.colors.track,
+    borderRadius: 4,
+    flex: 1,
+    height: 6,
+    maxWidth: 140,
+    overflow: "hidden"
+  },
+  userUsageFill: {
+    backgroundColor: theme.colors.primary,
+    borderRadius: 4,
+    height: 6
+  },
+  userUsageText: {
+    color: theme.colors.textMuted,
+    fontSize: 11,
+    fontWeight: "600"
   },
   userActions: {
     alignItems: "center",
@@ -6367,13 +6933,41 @@ const createStyles = (theme: Theme) => {
   switchRow: {
     alignItems: "center",
     flexDirection: "row",
+    gap: 12,
     justifyContent: "space-between",
     marginTop: 4
+  },
+  switchLabelWrap: {
+    flex: 1
   },
   switchLabel: {
     color: theme.colors.textSecondary,
     fontSize: 14,
     fontWeight: "700"
+  },
+  switchHint: {
+    color: theme.colors.textMuted,
+    fontSize: 12,
+    marginTop: 2
+  },
+  settingsHeaderRow: {
+    alignItems: "center",
+    flexDirection: "row",
+    justifyContent: "space-between"
+  },
+  accountBadge: {
+    alignItems: "center",
+    backgroundColor: theme.colors.primarySoft,
+    borderRadius: 12,
+    flexDirection: "row",
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5
+  },
+  accountBadgeText: {
+    color: theme.colors.primary,
+    fontSize: 12,
+    fontWeight: "800"
   },
   hintText: {
     color: theme.colors.textMuted,
@@ -6489,6 +7083,13 @@ const createStyles = (theme: Theme) => {
     justifyContent: "center",
     width: 34
   },
+  docActionButton: {
+    alignItems: "center",
+    borderRadius: 8,
+    height: 30,
+    justifyContent: "center",
+    width: 28
+  },
   breadcrumbBack: {
     alignItems: "center",
     flexDirection: "row",
@@ -6582,16 +7183,16 @@ const createStyles = (theme: Theme) => {
   themeGrid: {
     flexDirection: "row",
     flexWrap: "wrap",
-    gap: 12,
+    gap: 10,
     marginTop: 12
   },
   themeCard: {
     alignItems: "center",
     backgroundColor: theme.colors.card,
     borderColor: theme.colors.border,
-    borderRadius: 14,
+    borderRadius: 12,
     borderWidth: 1,
-    padding: 12,
+    padding: 10,
     width: "47.5%"
   },
   themeCardActive: {
@@ -6599,21 +7200,21 @@ const createStyles = (theme: Theme) => {
     borderWidth: 1.5
   },
   themeSwatch: {
-    borderRadius: 10,
-    height: 64,
+    borderRadius: 8,
+    height: 44,
     overflow: "hidden",
-    padding: 8,
+    padding: 6,
     width: "100%"
   },
   themeSwatchCard: {
-    borderRadius: 6,
-    gap: 4,
-    padding: 6,
+    borderRadius: 5,
+    gap: 3,
+    padding: 5,
     width: "100%"
   },
   themeSwatchAccent: {
     borderRadius: 3,
-    height: 6,
+    height: 5,
     width: "60%"
   },
   themeSwatchLine: {
@@ -6630,7 +7231,7 @@ const createStyles = (theme: Theme) => {
     alignItems: "center",
     flexDirection: "row",
     gap: 6,
-    marginTop: 10,
+    marginTop: 8,
     width: "100%"
   },
   themeCardText: {
@@ -6639,13 +7240,13 @@ const createStyles = (theme: Theme) => {
   },
   themeCardName: {
     color: theme.colors.text,
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: "800"
   },
   themeCardDesc: {
     color: theme.colors.textMuted,
-    fontSize: 11,
-    lineHeight: 15
+    fontSize: 10,
+    lineHeight: 13
   },
   protectionHeader: {
     alignItems: "center",

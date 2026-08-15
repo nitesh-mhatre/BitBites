@@ -1687,22 +1687,6 @@ function FilesCard({
       (songFilter !== "recent" || isRecentlyAdded(file))
   );
 
-  function showFileMenu(file: BackedUpFile, index: number) {
-    Alert.alert(displayTitle(file), undefined, [
-      { text: "Play", onPress: () => onPlayFile(index) },
-      { text: "Add to playlist", onPress: () => onAddToPlaylistPress(file) },
-      {
-        text: file.favorite ? "Remove favorite" : "Favorite",
-        onPress: () => onToggleFavorite(file)
-      },
-      { text: "Rename", onPress: () => onRename(file) },
-      { text: "Share", onPress: () => onShare(file) },
-      { text: "Download", onPress: () => onDownload(file) },
-      { text: "Delete", style: "destructive", onPress: () => onDelete(file) },
-      { text: "Cancel", style: "cancel" }
-    ]);
-  }
-
   return (
     <ScrollView
       contentContainerStyle={styles.cardContent}
@@ -1824,10 +1808,50 @@ function FilesCard({
               </View>
             </Pressable>
             <Pressable
-              onPress={() => showFileMenu(file, index)}
-              style={({ pressed }) => [styles.moreButton, pressed && styles.pressed]}
+              accessibilityLabel={file.favorite ? "Remove favorite" : "Favorite"}
+              onPress={() => onToggleFavorite(file)}
+              style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
             >
-              <Ionicons name="ellipsis-horizontal" color={theme.colors.textMuted} size={18} />
+              <Ionicons
+                color={file.favorite ? theme.colors.warning : theme.colors.textFaint}
+                name={file.favorite ? "star" : "star-outline"}
+                size={18}
+              />
+            </Pressable>
+            <Pressable
+              accessibilityLabel="Add to playlist"
+              onPress={() => onAddToPlaylistPress(file)}
+              style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
+            >
+              <Ionicons color={theme.colors.textFaint} name="list" size={20} />
+            </Pressable>
+            <Pressable
+              accessibilityLabel="Download"
+              onPress={() => onDownload(file)}
+              style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
+            >
+              <Ionicons color={theme.colors.textFaint} name="download-outline" size={18} />
+            </Pressable>
+            <Pressable
+              accessibilityLabel="Share"
+              onPress={() => onShare(file)}
+              style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
+            >
+              <Ionicons color={theme.colors.textFaint} name="share-outline" size={18} />
+            </Pressable>
+            <Pressable
+              accessibilityLabel="Rename"
+              onPress={() => onRename(file)}
+              style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
+            >
+              <Ionicons color={theme.colors.textFaint} name="pencil" size={18} />
+            </Pressable>
+            <Pressable
+              accessibilityLabel="Delete"
+              onPress={() => onDelete(file)}
+              style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
+            >
+              <Ionicons color={theme.colors.danger} name="trash-outline" size={18} />
             </Pressable>
           </View>
         ))
