@@ -25,6 +25,7 @@ var (
 	ErrNotFound      = errors.New("file not found")
 	ErrTooLarge      = errors.New("file exceeds maximum upload size")
 	ErrQuotaExceeded = errors.New("storage quota exceeded")
+	ErrDiskFull      = errors.New("storage is critically full")
 )
 
 // Thumbnail generation statuses. New images are queued as pending, the
@@ -83,6 +84,9 @@ type File struct {
 	DurationSeconds *int      `json:"durationSeconds"`
 	HasArtwork      bool      `json:"hasArtwork"`
 	Favorite        bool      `json:"favorite"`
+	// Lat/Lon are the GPS coordinates extracted from EXIF, when present.
+	Lat *float64 `json:"lat"`
+	Lon *float64 `json:"lon"`
 }
 
 // Folder is a user-created container for organizing uploaded documents.
@@ -226,6 +230,24 @@ var migrations = []string{
 		PRIMARY KEY (album_id, file_id)
 	);
 	CREATE INDEX IF NOT EXISTS idx_album_files_album ON album_files(album_id);`,
+	// v11: GPS coordinates from EXIF (for map navigation) and user tags for
+	// organizing documents. Lat/Lon are nil for files without coordinates;
+	// tags are per-user names linked to files through file_tags.
+	`ALTER TABLE files ADD COLUMN lat REAL;
+	ALTER TABLE files ADD COLUMN lon REAL;
+	CREATE TABLE IF NOT EXISTS tags (
+		id      INTEGER PRIMARY KEY AUTOINCREMENT,
+		user_id INTEGER NOT NULL,
+		name    TEXT    NOT NULL COLLATE NOCASE,
+		UNIQUE (user_id, name)
+	);
+	CREATE TABLE IF NOT EXISTS file_tags (
+		file_id INTEGER NOT NULL,
+		tag_id  INTEGER NOT NULL,
+		PRIMARY KEY (file_id, tag_id)
+	);
+	CREATE INDEX IF NOT EXISTS idx_file_tags_file ON file_tags(file_id);
+	CREATE INDEX IF NOT EXISTS idx_file_tags_tag ON file_tags(tag_id);`,
 }
 
 // Store persists uploaded file metadata in SQLite and their bytes under the
@@ -506,6 +528,65 @@ func (s *Store) SetDriveMode(mode string) error {
 	return err
 }
 
+// Storage threshold settings. WarnPercent is where the UI starts warning;
+// CriticalPercent is where uploads are blocked to protect the drives.
+const (
+	DefaultStorageWarnPercent     = 80
+	DefaultStorageCriticalPercent = 95
+	settingStorageWarn            = "storage_warn_percent"
+	settingStorageCritical        = "storage_critical_percent"
+)
+
+// StorageWarnPercent returns the configured warning threshold (percent used).
+func (s *Store) StorageWarnPercent() int {
+	value, err := s.getSettingInt(settingStorageWarn, DefaultStorageWarnPercent)
+	if err != nil {
+		return DefaultStorageWarnPercent
+	}
+	return value
+}
+
+// StorageCriticalPercent returns the configured critical threshold (percent
+// used) at which uploads are blocked.
+func (s *Store) StorageCriticalPercent() int {
+	value, err := s.getSettingInt(settingStorageCritical, DefaultStorageCriticalPercent)
+	if err != nil {
+		return DefaultStorageCriticalPercent
+	}
+	return value
+}
+
+func (s *Store) getSettingInt(key string, fallback int) (int, error) {
+	var value int
+	err := s.db.QueryRow("SELECT value FROM settings WHERE key = ?", key).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fallback, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return value, nil
+}
+
+// SetStorageThresholds persists the warn/critical percentages. Both must be
+// between 1 and 99 and warn must be below critical.
+func (s *Store) SetStorageThresholds(warn, critical int) error {
+	if warn < 1 || warn > 99 || critical < 1 || critical > 99 || warn >= critical {
+		return errors.New("thresholds must satisfy 1 <= warn < critical <= 99")
+	}
+	if _, err := s.db.Exec(
+		"INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+		settingStorageWarn, warn,
+	); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(
+		"INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+		settingStorageCritical, critical,
+	)
+	return err
+}
+
 // Create streams src to disk and records metadata. A quotaMB greater than 0
 // enforces the per-user storage quota in megabytes (0 = unlimited). In mirror
 // mode the bytes are copied to every online drive; in independent mode they
@@ -515,6 +596,20 @@ func (s *Store) Create(userID int, name, contentType string, quotaMB int, src io
 	targets, canonical, err := s.targetDrives()
 	if err != nil {
 		return File{}, err
+	}
+
+	// Block uploads when the destination drives are critically full so the
+	// device never fills an SD card to the point of corruption.
+	critical := s.StorageCriticalPercent()
+	for _, drive := range targets {
+		total, free := diskUsage(drive.Path)
+		if total <= 0 {
+			continue
+		}
+		usedRatio := float64(total-free) / float64(total)
+		if usedRatio*100 >= float64(critical) {
+			return File{}, ErrDiskFull
+		}
 	}
 
 	if err := os.MkdirAll(s.userDir(0, userID), 0o755); err != nil {
@@ -569,6 +664,19 @@ func (s *Store) Create(userID int, name, contentType string, quotaMB int, src io
 		thumbStatus = ThumbPending
 	}
 
+	// Deduplication: if the user already has a file with these exact bytes,
+	// reuse its storage instead of writing a second copy. The new row links
+	// to the same bytes via a hard link, so deleting one file never harms
+	// the other. The lookup must match the *same user* so users cannot
+	// infer or overwrite each other's data through hashes.
+	var existingID int
+	var existingDrive int
+	err = s.db.QueryRow(
+		"SELECT id, drive_id FROM files WHERE user_id = ? AND sha256 = ? AND size = ? LIMIT 1",
+		userID, sum, written,
+	).Scan(&existingID, &existingDrive)
+	dedupeTarget := err == nil
+
 	now := time.Now().UTC()
 	res, err := s.db.Exec(
 		"INSERT INTO files (user_id, name, content_type, size, sha256, thumbnail_status, drive_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -582,27 +690,61 @@ func (s *Store) Create(userID int, name, contentType string, quotaMB int, src io
 		return File{}, err
 	}
 
-	// Place the canonical copy, then mirror to the remaining targets.
-	if err := placeFile(tmp.Name(), s.diskPath(canonical.ID, userID, int(id))); err != nil {
-		_, _ = s.db.Exec("DELETE FROM files WHERE id = ?", id)
-		return File{}, err
-	}
+	// Place the canonical copy, then mirror to the remaining targets. When
+	// deduplicating, hard-link each copy to the existing file's bytes on the
+	// same drive so no extra storage is used; fall back to a full copy if the
+	// existing bytes are unreachable (e.g. a drive went offline).
 	canonicalPath := s.diskPath(canonical.ID, userID, int(id))
-	for _, drive := range targets {
-		if drive.ID == canonical.ID {
-			continue
+	if dedupeTarget && existingDrive == canonical.ID {
+		if err := os.Link(s.diskPath(canonical.ID, userID, existingID), canonicalPath); err == nil {
+			for _, drive := range targets {
+				if drive.ID == canonical.ID {
+					continue
+				}
+				if err := os.Link(s.diskPath(drive.ID, userID, existingID), s.diskPath(drive.ID, userID, int(id))); err != nil {
+					// The canonical hard link exists; mirror failures keep the
+					// file rather than failing the upload.
+					continue
+				}
+			}
+		} else {
+			// Existing bytes unreachable: store a normal copy.
+			if err := placeFile(tmp.Name(), canonicalPath); err != nil {
+				_, _ = s.db.Exec("DELETE FROM files WHERE id = ?", id)
+				return File{}, err
+			}
+			for _, drive := range targets {
+				if drive.ID == canonical.ID {
+					continue
+				}
+				if err := copyFile(canonicalPath, s.diskPath(drive.ID, userID, int(id))); err != nil {
+					continue
+				}
+			}
 		}
-		if err := copyFile(canonicalPath, s.diskPath(drive.ID, userID, int(id))); err != nil {
-			// A mirror copy failed but the canonical copy exists; keep the
-			// file rather than failing the upload.
-			continue
+	} else {
+		if err := placeFile(tmp.Name(), canonicalPath); err != nil {
+			_, _ = s.db.Exec("DELETE FROM files WHERE id = ?", id)
+			return File{}, err
+		}
+		for _, drive := range targets {
+			if drive.ID == canonical.ID {
+				continue
+			}
+			if err := copyFile(canonicalPath, s.diskPath(drive.ID, userID, int(id))); err != nil {
+				// A mirror copy failed but the canonical copy exists; keep the
+				// file rather than failing the upload.
+				continue
+			}
 		}
 	}
 
 	// Audio files get their embedded tags extracted so the music player can
-	// show real titles/artists and cover art. Metadata problems never fail an
-	// upload: the file stays, just untagged.
+	// show real titles/artists and cover art. Images get GPS coordinates from
+	// EXIF for map navigation. Metadata problems never fail an upload: the
+	// file stays, just untagged.
 	_ = s.storeMetadata(userID, int(id))
+	_ = s.storeGps(userID, int(id))
 
 	created, err := s.Get(userID, int(id))
 	if err != nil {
@@ -614,7 +756,7 @@ func (s *Store) Create(userID int, name, contentType string, quotaMB int, src io
 // ListByUser returns the user's files, newest first.
 func (s *Store) ListByUser(userID int) ([]File, error) {
 	rows, err := s.db.Query(
-		"SELECT id, user_id, name, content_type, size, sha256, drive_id, folder_id, created_at, title, artist, album, has_artwork, genre, duration_seconds, favorite FROM files WHERE user_id = ? ORDER BY id DESC",
+		"SELECT id, user_id, name, content_type, size, sha256, drive_id, folder_id, created_at, title, artist, album, has_artwork, genre, duration_seconds, favorite, lat, lon FROM files WHERE user_id = ? ORDER BY id DESC",
 		userID,
 	)
 	if err != nil {
@@ -636,7 +778,7 @@ func (s *Store) ListByUser(userID int) ([]File, error) {
 // Get returns metadata for one of the user's files.
 func (s *Store) Get(userID, id int) (File, error) {
 	return s.fileFromQuery(
-		"SELECT id, user_id, name, content_type, size, sha256, drive_id, folder_id, created_at, title, artist, album, has_artwork, genre, duration_seconds, favorite FROM files WHERE id = ? AND user_id = ?",
+		"SELECT id, user_id, name, content_type, size, sha256, drive_id, folder_id, created_at, title, artist, album, has_artwork, genre, duration_seconds, favorite, lat, lon FROM files WHERE id = ? AND user_id = ?",
 		id, userID,
 	)
 }
@@ -697,6 +839,9 @@ func (s *Store) Delete(userID, id int) (bool, error) {
 		return true, err
 	}
 	if _, err := s.db.Exec("DELETE FROM album_files WHERE file_id = ?", id); err != nil {
+		return true, err
+	}
+	if _, err := s.db.Exec("DELETE FROM file_tags WHERE file_id = ?", id); err != nil {
 		return true, err
 	}
 	for _, d := range s.drives {
@@ -760,6 +905,9 @@ func (s *Store) DeleteUserData(userID int) (int, error) {
 		return len(ids), err
 	}
 	if _, err := s.db.Exec("DELETE FROM albums WHERE user_id = ?", userID); err != nil {
+		return len(ids), err
+	}
+	if _, err := s.db.Exec("DELETE FROM tags WHERE user_id = ?", userID); err != nil {
 		return len(ids), err
 	}
 	return len(ids), nil
@@ -1016,7 +1164,7 @@ func (s *Store) PlaylistTracks(userID, playlistID int) ([]PlaylistTrack, error) 
 		return nil, err
 	}
 	rows, err := s.db.Query(
-		`SELECT f.id, f.user_id, f.name, f.content_type, f.size, f.sha256, f.drive_id, f.folder_id, f.created_at, f.title, f.artist, f.album, f.has_artwork, f.genre, f.duration_seconds, f.favorite, pf.position
+		`SELECT f.id, f.user_id, f.name, f.content_type, f.size, f.sha256, f.drive_id, f.folder_id, f.created_at, f.title, f.artist, f.album, f.has_artwork, f.genre, f.duration_seconds, f.favorite, f.lat, f.lon, pf.position
 		 FROM playlist_files pf JOIN files f ON f.id = pf.file_id
 		 WHERE pf.playlist_id = ? AND f.user_id = ?
 		 ORDER BY pf.position`,
@@ -1270,7 +1418,7 @@ func (s *Store) AlbumPhotos(userID, albumID int) ([]AlbumPhoto, error) {
 		return nil, err
 	}
 	rows, err := s.db.Query(
-		`SELECT f.id, f.user_id, f.name, f.content_type, f.size, f.sha256, f.drive_id, f.folder_id, f.created_at, f.title, f.artist, f.album, f.has_artwork, f.genre, f.duration_seconds, f.favorite, af.position
+		`SELECT f.id, f.user_id, f.name, f.content_type, f.size, f.sha256, f.drive_id, f.folder_id, f.created_at, f.title, f.artist, f.album, f.has_artwork, f.genre, f.duration_seconds, f.favorite, f.lat, f.lon, af.position
 		 FROM album_files af JOIN files f ON f.id = af.file_id
 		 WHERE af.album_id = ? AND f.user_id = ?
 		 ORDER BY af.position`,
@@ -1481,6 +1629,151 @@ func (s *Store) folderFromQuery(query string, args ...any) (Folder, error) {
 	return f, nil
 }
 
+// ListTags returns the user's tags, sorted by usage (most files first).
+func (s *Store) ListTags(userID int) ([]string, error) {
+	rows, err := s.db.Query(
+		`SELECT t.name FROM tags t
+		 LEFT JOIN file_tags ft ON ft.tag_id = t.id
+		 WHERE t.user_id = ?
+		 GROUP BY t.id ORDER BY COUNT(ft.file_id) DESC, t.name COLLATE NOCASE`,
+		userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	tags := []string{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		tags = append(tags, name)
+	}
+	return tags, rows.Err()
+}
+
+// FileTags returns the tags attached to one of the user's files. Returns
+// ErrNotFound when the file does not belong to the user or does not exist.
+func (s *Store) FileTags(userID, fileID int) ([]string, error) {
+	if _, err := s.Get(userID, fileID); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(
+		`SELECT t.name FROM tags t
+		 JOIN file_tags ft ON ft.tag_id = t.id
+		 WHERE ft.file_id = ? AND t.user_id = ?
+		 ORDER BY t.name COLLATE NOCASE`,
+		fileID, userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	tags := []string{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		tags = append(tags, name)
+	}
+	return tags, rows.Err()
+}
+
+// AddFileTag attaches a tag (creating it if needed) to one of the user's
+// files. Tag names are trimmed and case-insensitively unique per user.
+// Returns ErrNotFound when the file does not belong to the user.
+func (s *Store) AddFileTag(userID, fileID int, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return errors.New("tag name is required")
+	}
+	if _, err := s.Get(userID, fileID); err != nil {
+		return err
+	}
+
+	// Upsert the tag (name is case-insensitively unique per user), then link
+	// it to the file; linking an already-linked tag is a no-op.
+	res, err := s.db.Exec(
+		"INSERT OR IGNORE INTO tags (user_id, name) VALUES (?, ?)",
+		userID, name,
+	)
+	if err != nil {
+		return err
+	}
+	var tagID int64
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		if err := s.db.QueryRow("SELECT id FROM tags WHERE user_id = ? AND name = ?", userID, name).Scan(&tagID); err != nil {
+			return err
+		}
+	} else {
+		tagID, err = res.LastInsertId()
+		if err != nil {
+			return err
+		}
+	}
+	_, err = s.db.Exec(
+		"INSERT OR IGNORE INTO file_tags (file_id, tag_id) VALUES (?, ?)",
+		fileID, tagID,
+	)
+	return err
+}
+
+// RemoveFileTag detaches a tag from one of the user's files. Unknown tags
+// and files are no-ops.
+func (s *Store) RemoveFileTag(userID, fileID int, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`DELETE FROM file_tags WHERE file_id = ? AND tag_id IN
+		 (SELECT id FROM tags WHERE user_id = ? AND name = ?)`,
+		fileID, userID, name,
+	)
+	return err
+}
+
+// TagsForFiles returns, for every file id given, the tags attached to it.
+// Files without tags map to an empty list. Unknown ids are omitted.
+func (s *Store) TagsForFiles(userID int, fileIDs []int) (map[int][]string, error) {
+	result := make(map[int][]string, len(fileIDs))
+	if len(fileIDs) == 0 {
+		return result, nil
+	}
+
+	// Build the placeholders: ?,?,?… (one question mark per file id inside
+	// a single IN list; parenthesizing each id individually is invalid SQL).
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(fileIDs)), ",")
+	args := make([]any, 0, len(fileIDs))
+	for _, id := range fileIDs {
+		args = append(args, id)
+	}
+	rows, err := s.db.Query(
+		`SELECT ft.file_id, t.name FROM file_tags ft
+		 JOIN tags t ON t.id = ft.tag_id
+		 WHERE t.user_id = ? AND ft.file_id IN (`+placeholders+`)`+
+			` ORDER BY t.name COLLATE NOCASE`,
+		append([]any{userID}, args...)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var fileID int
+		var name string
+		if err := rows.Scan(&fileID, &name); err != nil {
+			return nil, err
+		}
+		result[fileID] = append(result[fileID], name)
+	}
+	return result, rows.Err()
+}
+
 // backfillHashes computes and stores the SHA-256 digest for any file record
 // that predates the sha256 column (migration v2). Files whose bytes are
 // missing are left with an empty hash so they surface as unverifiable rather
@@ -1664,10 +1957,11 @@ func scanFile(row rowScanner) (File, error) {
 	var folderID sql.NullInt64
 	var createdAt string
 	var hasArtwork, favorite int
+	var lat, lon sql.NullFloat64
 	err := row.Scan(
 		&f.ID, &f.UserID, &f.Name, &f.ContentType, &f.Size, &f.SHA256, &f.DriveID,
 		&folderID, &createdAt, &f.Title, &f.Artist, &f.Album, &hasArtwork,
-		&f.Genre, &f.DurationSeconds, &favorite,
+		&f.Genre, &f.DurationSeconds, &favorite, &lat, &lon,
 	)
 	if err != nil {
 		return File{}, err
@@ -1675,6 +1969,12 @@ func scanFile(row rowScanner) (File, error) {
 	if folderID.Valid {
 		value := int(folderID.Int64)
 		f.FolderID = &value
+	}
+	if lat.Valid {
+		f.Lat = &lat.Float64
+	}
+	if lon.Valid {
+		f.Lon = &lon.Float64
 	}
 	f.HasArtwork = hasArtwork != 0
 	f.Favorite = favorite != 0
@@ -1709,10 +2009,11 @@ func scanPlaylistTrack(row playlistRowScanner) (PlaylistTrack, error) {
 	var folderID sql.NullInt64
 	var createdAt string
 	var hasArtwork, favorite int
+	var lat, lon sql.NullFloat64
 	err := row.Scan(
 		&track.ID, &track.UserID, &track.Name, &track.ContentType, &track.Size, &track.SHA256,
 		&track.DriveID, &folderID, &createdAt, &track.Title, &track.Artist, &track.Album,
-		&hasArtwork, &track.Genre, &track.DurationSeconds, &favorite, &track.Position,
+		&hasArtwork, &track.Genre, &track.DurationSeconds, &favorite, &lat, &lon, &track.Position,
 	)
 	if err != nil {
 		return PlaylistTrack{}, err
@@ -1720,6 +2021,12 @@ func scanPlaylistTrack(row playlistRowScanner) (PlaylistTrack, error) {
 	if folderID.Valid {
 		value := int(folderID.Int64)
 		track.FolderID = &value
+	}
+	if lat.Valid {
+		track.Lat = &lat.Float64
+	}
+	if lon.Valid {
+		track.Lon = &lon.Float64
 	}
 	track.HasArtwork = hasArtwork != 0
 	track.Favorite = favorite != 0
@@ -1742,10 +2049,11 @@ func scanAlbumPhoto(row albumRowScanner) (AlbumPhoto, error) {
 	var folderID sql.NullInt64
 	var createdAt string
 	var hasArtwork, favorite int
+	var lat, lon sql.NullFloat64
 	err := row.Scan(
 		&photo.ID, &photo.UserID, &photo.Name, &photo.ContentType, &photo.Size, &photo.SHA256,
 		&photo.DriveID, &folderID, &createdAt, &photo.Title, &photo.Artist, &photo.Album,
-		&hasArtwork, &photo.Genre, &photo.DurationSeconds, &favorite, &photo.Position,
+		&hasArtwork, &photo.Genre, &photo.DurationSeconds, &favorite, &lat, &lon, &photo.Position,
 	)
 	if err != nil {
 		return AlbumPhoto{}, err
@@ -1753,6 +2061,12 @@ func scanAlbumPhoto(row albumRowScanner) (AlbumPhoto, error) {
 	if folderID.Valid {
 		value := int(folderID.Int64)
 		photo.FolderID = &value
+	}
+	if lat.Valid {
+		photo.Lat = &lat.Float64
+	}
+	if lon.Valid {
+		photo.Lon = &lon.Float64
 	}
 	photo.HasArtwork = hasArtwork != 0
 	photo.Favorite = favorite != 0

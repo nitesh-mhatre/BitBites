@@ -106,6 +106,41 @@ func TestLoginInvalidCredentials(t *testing.T) {
 	}
 }
 
+func TestLoginLockout(t *testing.T) {
+	store := newTestStore(t)
+	if _, err := store.Register("admin", "password123", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// MaxLoginAttempts failures lock the account; even the right password is
+	// then rejected until the lock expires.
+	for i := 0; i < MaxLoginAttempts-1; i++ {
+		if _, _, err := store.Login("admin", "wrong"); err != ErrInvalidCredentials {
+			t.Fatalf("attempt %d: expected ErrInvalidCredentials, got %v", i, err)
+		}
+	}
+	if _, _, err := store.Login("admin", "wrong"); err != ErrAccountLocked {
+		t.Fatalf("expected ErrAccountLocked after %d failures, got %v", MaxLoginAttempts, err)
+	}
+	if _, _, err := store.Login("admin", "password123"); err != ErrAccountLocked {
+		t.Fatalf("expected ErrAccountLocked even with the right password, got %v", err)
+	}
+
+	// Expiring the lock (simulated) clears the failure state.
+	if _, err := store.db.Exec("UPDATE users SET locked_until = NULL WHERE username = ?", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.Login("admin", "password123"); err != nil {
+		t.Fatalf("expected successful login after unlock, got %v", err)
+	}
+
+	// A single wrong password after a success still works normally (no
+	// leftover lock state).
+	if _, _, err := store.Login("admin", "wrong"); err != ErrInvalidCredentials {
+		t.Fatalf("expected ErrInvalidCredentials, got %v", err)
+	}
+}
+
 func TestPersistenceAcrossReopen(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "auth.db")

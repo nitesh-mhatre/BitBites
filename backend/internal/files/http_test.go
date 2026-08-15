@@ -858,6 +858,52 @@ func TestFileRenameAndFavoriteRoutes(t *testing.T) {
 	}
 }
 
+func TestTagRoutes(t *testing.T) {
+	authStore, _, mux := newTestServer(t)
+	if _, err := authStore.Register("admin", "password123", nil); err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := authStore.Login("admin", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	doc := uploadFile(t, mux, token, "invoice.pdf", "pdf-bytes")
+
+	// Add, list, and check the file list carries tags.
+	if rr := doRequest(mux, "POST", fmt.Sprintf("/api/files/%d/tags", doc.ID), token, `{"name":"invoice"}`); rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 adding tag, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if rr := doRequest(mux, "GET", fmt.Sprintf("/api/files/%d/tags", doc.ID), token, ""); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "invoice") {
+		t.Fatalf("expected tag on file, got %d %s", rr.Code, rr.Body.String())
+	}
+	rr := doRequest(mux, "GET", "/api/files", token, "")
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), fmt.Sprintf(`"tags":{"%d":["invoice"]}`, doc.ID)) {
+		t.Fatalf("expected tags in file list, got %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := doRequest(mux, "GET", "/api/tags", token, ""); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "invoice") {
+		t.Fatalf("expected tag in tag list, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Blank and foreign-file adds are rejected.
+	if rr := doRequest(mux, "POST", fmt.Sprintf("/api/files/%d/tags", doc.ID), token, `{"name":"  "}`); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for blank tag, got %d", rr.Code)
+	}
+	if rr := doRequest(mux, "POST", "/api/files/9999/tags", token, `{"name":"x"}`); rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", rr.Code)
+	}
+
+	// Remove the tag.
+	if rr := doRequest(mux, "DELETE", fmt.Sprintf("/api/files/%d/tags/invoice", doc.ID), token, ""); rr.Code != http.StatusOK || strings.Contains(rr.Body.String(), "invoice") {
+		t.Fatalf("expected tag removed, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Tag routes require auth.
+	if rr := doRequest(mux, "GET", "/api/tags", "", ""); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", rr.Code)
+	}
+}
+
 func TestUploadRejectsMissingFileField(t *testing.T) {
 	authStore, _, mux := newTestServer(t)
 	if _, err := authStore.Register("admin", "password123", nil); err != nil {

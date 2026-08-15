@@ -813,6 +813,151 @@ func TestRenameAndFavorite(t *testing.T) {
 	}
 }
 
+func TestDeduplicationReusesBytes(t *testing.T) {
+	store := newTestStore(t)
+
+	// Two uploads of identical bytes dedupe: the second record links to the
+	// first file's storage via a hard link, so both rows exist but the bytes
+	// are shared.
+	content := "identical-bytes"
+	first, err := store.Create(1, "a.bin", "application/octet-stream", 0, strings.NewReader(content))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.Create(1, "b.bin", "application/octet-stream", 0, strings.NewReader(content))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Both files exist with the same digest.
+	if first.SHA256 == "" || first.SHA256 != second.SHA256 {
+		t.Fatalf("expected identical hashes, got %q vs %q", first.SHA256, second.SHA256)
+	}
+	firstBytes, err := os.ReadFile(store.diskPath(first.DriveID, 1, first.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondBytes, err := os.ReadFile(store.diskPath(second.DriveID, 1, second.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(firstBytes) != content || string(secondBytes) != content {
+		t.Fatalf("unexpected stored bytes: %q %q", firstBytes, secondBytes)
+	}
+
+	// Deleting one file must not destroy the other's bytes (hard link).
+	if _, err := store.Delete(1, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(store.diskPath(second.DriveID, 1, second.ID)); err != nil {
+		t.Fatalf("expected second file bytes to survive, got %v", err)
+	}
+}
+
+func TestFileTags(t *testing.T) {
+	store := newTestStore(t)
+
+	f, err := store.Create(1, "doc.pdf", "application/pdf", 0, strings.NewReader("pdf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Tag names are trimmed and case-insensitively deduplicated.
+	if err := store.AddFileTag(1, f.ID, "  invoice "); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddFileTag(1, f.ID, "INVOICE"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddFileTag(1, f.ID, "receipt"); err != nil {
+		t.Fatal(err)
+	}
+
+	tags, err := store.FileTags(1, f.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tags) != 2 {
+		t.Fatalf("expected 2 unique tags, got %+v", tags)
+	}
+
+	all, err := store.ListTags(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("expected 2 tags listed, got %+v", all)
+	}
+
+	// Blank tags and cross-user files are rejected; removing is a no-op.
+	if err := store.AddFileTag(1, f.ID, "  "); err == nil {
+		t.Fatal("expected error for blank tag")
+	}
+	if err := store.AddFileTag(2, f.ID, "x"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for foreign file, got %v", err)
+	}
+	if err := store.RemoveFileTag(1, f.ID, "receipt"); err != nil {
+		t.Fatal(err)
+	}
+	tags, err = store.FileTags(1, f.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tags) != 1 || tags[0] != "invoice" {
+		t.Fatalf("expected only invoice left, got %+v", tags)
+	}
+}
+
+func TestTagsForFilesMultipleFiles(t *testing.T) {
+	store := newTestStore(t)
+
+	// Several files so the IN list has more than one placeholder — the query
+	// must build a single IN (?,?,?) list, not one parenthesized item per id.
+	first, err := store.Create(1, "a.pdf", "application/pdf", 0, strings.NewReader("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.Create(1, "b.pdf", "application/pdf", 0, strings.NewReader("b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddFileTag(1, first.ID, "invoice"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddFileTag(1, second.ID, "receipt"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Asking for both files at once must not error and must return each
+	// file's own tags.
+	tags, err := store.TagsForFiles(1, []int{first.ID, second.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tags) != 2 {
+		t.Fatalf("expected tags for 2 files, got %+v", tags)
+	}
+	if len(tags[first.ID]) != 1 || tags[first.ID][0] != "invoice" {
+		t.Fatalf("expected invoice on first file, got %+v", tags[first.ID])
+	}
+	if len(tags[second.ID]) != 1 || tags[second.ID][0] != "receipt" {
+		t.Fatalf("expected receipt on second file, got %+v", tags[second.ID])
+	}
+
+	// Untagged files map to an empty list, and unknown ids are omitted.
+	third, err := store.Create(1, "c.txt", "text/plain", 0, strings.NewReader("c"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tags, err = store.TagsForFiles(1, []int{third.ID, 9999})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tags[third.ID]) != 0 {
+		t.Fatalf("expected no tags on third file, got %+v", tags[third.ID])
+	}
+}
+
 func TestCreateRejectsOversizedFile(t *testing.T) {
 	store := newTestStore(t)
 	old := MaxUploadBytes

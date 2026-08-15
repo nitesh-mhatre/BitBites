@@ -63,6 +63,9 @@ func RegisterRoutes(mux *http.ServeMux, store *Store, authStore *auth.Store) {
 				auth.WriteError(w, http.StatusRequestEntityTooLarge, "file exceeds the maximum upload size")
 			case errors.Is(err, ErrQuotaExceeded):
 				auth.WriteError(w, http.StatusInsufficientStorage, "storage quota exceeded")
+			case errors.Is(err, ErrDiskFull):
+				auth.WriteError(w, http.StatusInsufficientStorage, "storage is critically full; uploads are paused")
+
 			default:
 				auth.WriteError(w, http.StatusInternalServerError, "could not store file")
 			}
@@ -83,7 +86,18 @@ func RegisterRoutes(mux *http.ServeMux, store *Store, authStore *auth.Store) {
 			auth.WriteError(w, http.StatusInternalServerError, "could not list files")
 			return
 		}
-		auth.WriteJSON(w, http.StatusOK, map[string]any{"files": files})
+		// Attach every file's tags in one query so the UI can show and filter
+		// them without a request per file.
+		ids := make([]int, 0, len(files))
+		for _, f := range files {
+			ids = append(ids, f.ID)
+		}
+		tags, err := store.TagsForFiles(user.ID, ids)
+		if err != nil {
+			auth.WriteError(w, http.StatusInternalServerError, "could not list file tags")
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"files": files, "tags": tags})
 	})
 
 	mux.HandleFunc("GET /api/files/{id}/content", func(w http.ResponseWriter, r *http.Request) {
@@ -337,6 +351,62 @@ func RegisterRoutes(mux *http.ServeMux, store *Store, authStore *auth.Store) {
 		auth.WriteJSON(w, http.StatusOK, map[string]any{"mode": mode, "drives": drives})
 	})
 
+	mux.HandleFunc("GET /api/device", func(w http.ResponseWriter, r *http.Request) {
+		if _, err := auth.UserFromRequest(r, authStore); err != nil {
+			writeAuthError(w)
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"device": store.DeviceStatus()})
+	})
+
+	mux.HandleFunc("GET /api/settings", func(w http.ResponseWriter, r *http.Request) {
+		if _, err := auth.UserFromRequest(r, authStore); err != nil {
+			writeAuthError(w)
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{
+			"warnPercent":     store.StorageWarnPercent(),
+			"criticalPercent": store.StorageCriticalPercent(),
+		})
+	})
+
+	mux.HandleFunc("PUT /api/settings", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+		if !user.IsAdmin {
+			auth.WriteError(w, http.StatusForbidden, "admin privileges required")
+			return
+		}
+
+		var req struct {
+			WarnPercent     *int `json:"warnPercent"`
+			CriticalPercent *int `json:"criticalPercent"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			auth.WriteError(w, http.StatusBadRequest, "invalid JSON request body")
+			return
+		}
+		warn := store.StorageWarnPercent()
+		critical := store.StorageCriticalPercent()
+		if req.WarnPercent != nil {
+			warn = *req.WarnPercent
+		}
+		if req.CriticalPercent != nil {
+			critical = *req.CriticalPercent
+		}
+		if err := store.SetStorageThresholds(warn, critical); err != nil {
+			auth.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{
+			"warnPercent":     store.StorageWarnPercent(),
+			"criticalPercent": store.StorageCriticalPercent(),
+		})
+	})
+
 	mux.HandleFunc("GET /api/folders", func(w http.ResponseWriter, r *http.Request) {
 		user, err := auth.UserFromRequest(r, authStore)
 		if err != nil {
@@ -429,6 +499,109 @@ func RegisterRoutes(mux *http.ServeMux, store *Store, authStore *auth.Store) {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("GET /api/tags", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		tags, err := store.ListTags(user.ID)
+		if err != nil {
+			auth.WriteError(w, http.StatusInternalServerError, "could not list tags")
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"tags": tags})
+	})
+
+	mux.HandleFunc("GET /api/files/{id}/tags", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		id, ok := parseFileID(w, r)
+		if !ok {
+			return
+		}
+
+		tags, err := store.FileTags(user.ID, id)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				auth.WriteError(w, http.StatusNotFound, "file not found")
+				return
+			}
+			auth.WriteError(w, http.StatusInternalServerError, "could not load file tags")
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"tags": tags})
+	})
+
+	mux.HandleFunc("POST /api/files/{id}/tags", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		id, ok := parseFileID(w, r)
+		if !ok {
+			return
+		}
+
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			auth.WriteError(w, http.StatusBadRequest, "invalid JSON request body")
+			return
+		}
+
+		if err := store.AddFileTag(user.ID, id, req.Name); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				auth.WriteError(w, http.StatusNotFound, "file not found")
+				return
+			}
+			auth.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		tags, err := store.FileTags(user.ID, id)
+		if err != nil {
+			auth.WriteError(w, http.StatusInternalServerError, "could not load file tags")
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"tags": tags})
+	})
+
+	mux.HandleFunc("DELETE /api/files/{id}/tags/{name}", func(w http.ResponseWriter, r *http.Request) {
+		user, err := auth.UserFromRequest(r, authStore)
+		if err != nil {
+			writeAuthError(w)
+			return
+		}
+
+		id, ok := parseFileID(w, r)
+		if !ok {
+			return
+		}
+
+		if err := store.RemoveFileTag(user.ID, id, r.PathValue("name")); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				auth.WriteError(w, http.StatusNotFound, "file not found")
+				return
+			}
+			auth.WriteError(w, http.StatusInternalServerError, "could not remove tag")
+			return
+		}
+		tags, err := store.FileTags(user.ID, id)
+		if err != nil {
+			auth.WriteError(w, http.StatusInternalServerError, "could not load file tags")
+			return
+		}
+		auth.WriteJSON(w, http.StatusOK, map[string]any{"tags": tags})
 	})
 
 	mux.HandleFunc("PATCH /api/files/{id}", func(w http.ResponseWriter, r *http.Request) {

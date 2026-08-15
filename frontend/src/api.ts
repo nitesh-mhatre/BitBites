@@ -37,6 +37,25 @@ export type BackedUpFile = {
   durationSeconds?: number | null;
   hasArtwork?: boolean;
   favorite?: boolean;
+  lat?: number | null;
+  lon?: number | null;
+};
+
+export type DeviceStatus = {
+  cpu: number;
+  memoryUsed: number;
+  memoryTotal: number;
+  drives: {
+    id: number;
+    path: string;
+    online: boolean;
+    total: number;
+    free: number;
+    used: number;
+    usedRatio: number;
+  }[];
+  warnPercent: number;
+  criticalPercent: number;
 };
 
 export type Folder = {
@@ -224,7 +243,9 @@ export async function resetUserData(token: string, id: number) {
 }
 
 export async function listFiles(token: string) {
-  return request<{ files: BackedUpFile[] }>("/api/files", {}, token);
+  // The list also carries each file's tags ({ [fileId]: string[] }) so the
+  // UI can show and filter them without a request per file.
+  return request<{ files: BackedUpFile[]; tags?: Record<number, string[]> }>("/api/files", {}, token);
 }
 
 export async function uploadFile(
@@ -473,6 +494,59 @@ export async function setDriveMode(token: string, mode: string) {
       method: "PUT",
       body: JSON.stringify({ mode })
     },
+    token
+  );
+}
+
+export async function getDeviceStatus(token: string) {
+  return request<{ device: DeviceStatus }>("/api/device", {}, token);
+}
+
+export async function getStorageSettings(token: string) {
+  return request<{ warnPercent: number; criticalPercent: number }>("/api/settings", {}, token);
+}
+
+export async function setStorageSettings(
+  token: string,
+  settings: { warnPercent?: number; criticalPercent?: number }
+) {
+  return request<{ warnPercent: number; criticalPercent: number }>(
+    "/api/settings",
+    {
+      method: "PUT",
+      body: JSON.stringify(settings)
+    },
+    token
+  );
+}
+
+export async function listTags(token: string) {
+  return request<{ tags: string[] }>("/api/tags", {}, token);
+}
+
+export async function addFileTag(token: string, fileId: number, name: string) {
+  return request<{ tags: string[] }>(
+    `/api/files/${fileId}/tags`,
+    {
+      method: "POST",
+      body: JSON.stringify({ name })
+    },
+    token
+  );
+}
+
+export async function removeFileTag(token: string, fileId: number, name: string) {
+  return request<{ tags: string[] }>(`/api/files/${fileId}/tags/${name}`, { method: "DELETE" }, token);
+}
+
+export async function getBackupsPaused(token: string) {
+  return request<{ paused: boolean }>("/api/backups/paused", {}, token);
+}
+
+export async function setBackupsPaused(token: string, paused: boolean) {
+  return request<{ paused: boolean }>(
+    `/api/backups/${paused ? "pause" : "resume"}`,
+    { method: "POST" },
     token
   );
 }

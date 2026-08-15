@@ -108,6 +108,11 @@ var migrations = []string{
 	// v2: optional link to the uploaded file id so the worker can verify the
 	// backed-up item against the stored file's SHA-256 digest.
 	`ALTER TABLE backup_items ADD COLUMN file_id INTEGER NOT NULL DEFAULT 0;`,
+	// v3: a small settings table so the pause flag survives restarts.
+	`CREATE TABLE IF NOT EXISTS settings (
+		key   TEXT PRIMARY KEY,
+		value TEXT NOT NULL
+	);`,
 }
 
 // Store persists backup jobs and per-item progress in SQLite.
@@ -145,6 +150,26 @@ func NewStore(dbPath string) (*Store, error) {
 
 func (s *Store) Close() error {
 	return s.db.Close()
+}
+
+// Paused reports whether automatic backup processing is paused.
+func (s *Store) Paused() bool {
+	var value string
+	err := s.db.QueryRow("SELECT value FROM settings WHERE key = 'paused'").Scan(&value)
+	return err == nil && value == "1"
+}
+
+// SetPaused pauses (or resumes) the automatic backup worker.
+func (s *Store) SetPaused(paused bool) error {
+	value := "0"
+	if paused {
+		value = "1"
+	}
+	_, err := s.db.Exec(
+		"INSERT INTO settings (key, value) VALUES ('paused', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+		value,
+	)
+	return err
 }
 
 // migrate applies any schema migrations newer than the current

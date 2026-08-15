@@ -1,12 +1,14 @@
 import { Ionicons } from "@expo/vector-icons";
 import { createBottomTabNavigator } from "@react-navigation/bottom-tabs";
 import { NavigationContainer } from "@react-navigation/native";
+import { useEvent } from "expo";
 import * as DocumentPicker from "expo-document-picker";
 import { File, Paths } from "expo-file-system";
 import * as ImagePicker from "expo-image-picker";
 import * as MediaLibrary from "expo-media-library";
 import * as Sharing from "expo-sharing";
 import { StatusBar } from "expo-status-bar";
+import { useVideoPlayer, VideoView } from "expo-video";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -948,6 +950,12 @@ function isImage(file: BackedUpFile) {
   return file.contentType.startsWith("image/");
 }
 
+// isVideo distinguishes videos, which the gallery can play back in the
+// viewer but cannot thumbnail with the image pipeline.
+function isVideo(file: BackedUpFile) {
+  return file.contentType.startsWith("video/");
+}
+
 function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
   const [serverFiles, setServerFiles] = useState<BackedUpFile[]>([]);
   const [localPhotos, setLocalPhotos] = useState<LocalPhoto[]>([]);
@@ -1038,7 +1046,7 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
         return;
       }
       const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ["images"],
+        mediaTypes: ["images", "videos"],
         allowsMultipleSelection: true,
         quality: 1
       });
@@ -1344,10 +1352,11 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
   const percentUsed = Math.round(usedFraction * 100);
   const nearFull = quotaBytes > 0 && usedFraction >= 0.9;
 
-  // Only images belong in the photo grid and viewer; the full file list above
+  // Photos and videos belong in the grid and viewer; the full file list above
   // still feeds the storage-used bar. Search + the Favorites filter narrow
   // what is shown and what the viewer navigates through.
-  const serverPhotos = serverFiles.filter(isImage);
+  const serverMedia = serverFiles.filter((file) => isImage(file) || isVideo(file));
+  const serverPhotos = serverMedia;
   const localPending = localPhotos.filter((photo) => !uploadedLocalUris.has(photo.uri));
   const query = searchQuery.trim().toLowerCase();
   const matchesPhoto = (file: BackedUpFile) =>
@@ -1533,7 +1542,16 @@ function GalleryScreen({ user, token }: { user: AuthUser; token: string }) {
                   onPress={() => openServerPhoto(file)}
                   style={({ pressed }) => [styles.photoCell, pressed && styles.pressed]}
                 >
-                  <PhotoThumb source={serverThumbSource(file)} />
+                  {isVideo(file) ? (
+                    <View style={styles.videoTile}>
+                      <Ionicons name="videocam" color="#94a3b8" size={28} />
+                      <View style={styles.videoPlayBadge}>
+                        <Ionicons name="play" color="#ffffff" size={14} />
+                      </View>
+                    </View>
+                  ) : (
+                    <PhotoThumb source={serverThumbSource(file)} />
+                  )}
                   <Pressable
                     onPress={() => toggleFavorite(file)}
                     style={({ pressed }) => [styles.favBadge, pressed && styles.pressed]}
@@ -2167,6 +2185,37 @@ function shortHash(sha256: string) {
   return sha256.length > 12 ? `${sha256.slice(0, 12)}…` : sha256;
 }
 
+// ServerVideo streams a backed-up video in the viewer with play/pause and a
+// loading indicator, matching how the music player streams audio. Playback
+// failures surface through the player's statusChange event (there is no
+// onError prop on VideoView).
+function ServerVideo({ source }: { source: ImageSourcePropType }) {
+  const uri = typeof source === "object" && source !== null && "uri" in source ? source.uri : "";
+  const player = useVideoPlayer(uri || null, (instance) => {
+    instance.play();
+  });
+  const { status } = useEvent(player, "statusChange", { status: "idle" as const });
+  const error = status === "error";
+
+  return (
+    <View style={styles.videoContainer}>
+      {error ? (
+        <View style={styles.videoError}>
+          <Ionicons name="alert-circle-outline" color="#94a3b8" size={40} />
+          <Text style={styles.videoErrorText}>Could not play this video</Text>
+        </View>
+      ) : (
+        <VideoView
+          player={player}
+          style={styles.videoPlayer}
+          contentFit="contain"
+          nativeControls
+        />
+      )}
+    </View>
+  );
+}
+
 function PhotoViewer({
   photos,
   index,
@@ -2216,6 +2265,17 @@ function PhotoViewer({
     } finally {
       setVerifying(false);
     }
+  }
+
+  // openInMaps opens the device's maps app at the photo's GPS coordinates.
+  function openInMaps() {
+    if (photo.kind !== "server" || photo.file.lat == null || photo.file.lon == null) {
+      return;
+    }
+    const url = `https://maps.google.com/?q=${photo.file.lat},${photo.file.lon}`;
+    Linking.openURL(url).catch(() =>
+      Alert.alert("Could not open maps", "No maps app is available on this device.")
+    );
   }
 
   function sourceFor(item: ViewerPhoto): ImageSourcePropType {
@@ -2306,7 +2366,11 @@ function PhotoViewer({
         >
           {photos.map((item, pageIndex) => (
             <View key={pageIndex} style={[styles.viewerPage, { width, height }]}>
-              <ZoomableImage onTap={onClose} source={sourceFor(item)} />
+              {item.kind === "server" && isVideo(item.file) ? (
+                <ServerVideo source={sourceFor(item)} />
+              ) : (
+                <ZoomableImage onTap={onClose} source={sourceFor(item)} />
+              )}
             </View>
           ))}
         </ScrollView>
@@ -2318,6 +2382,17 @@ function PhotoViewer({
           <View style={styles.viewerHeaderActions}>
             {photo.kind === "server" ? (
               <>
+                {photo.file.lat !== null &&
+                photo.file.lat !== undefined &&
+                photo.file.lon !== null &&
+                photo.file.lon !== undefined ? (
+                  <Pressable
+                    onPress={openInMaps}
+                    style={({ pressed }) => [styles.viewerIconButton, pressed && styles.pressed]}
+                  >
+                    <Ionicons name="map-outline" color="#ffffff" size={20} />
+                  </Pressable>
+                ) : null}
                 <Pressable
                   onPress={sharePhoto}
                   style={({ pressed }) => [styles.viewerIconButton, pressed && styles.pressed]}
@@ -3790,6 +3865,42 @@ const styles = StyleSheet.create({
     alignItems: "center",
     ...StyleSheet.absoluteFillObject,
     justifyContent: "center"
+  },
+  videoTile: {
+    alignItems: "center",
+    aspectRatio: 1,
+    backgroundColor: "#e2e8f0",
+    borderRadius: 8,
+    justifyContent: "center",
+    width: "100%"
+  },
+  videoPlayBadge: {
+    alignItems: "center",
+    backgroundColor: "rgba(15, 23, 42, 0.65)",
+    borderRadius: 15,
+    bottom: 6,
+    height: 30,
+    justifyContent: "center",
+    position: "absolute",
+    right: 6,
+    width: 30
+  },
+  videoContainer: {
+    alignItems: "center",
+    flex: 1,
+    justifyContent: "center"
+  },
+  videoPlayer: {
+    height: "100%",
+    width: "100%"
+  },
+  videoError: {
+    alignItems: "center",
+    gap: 8
+  },
+  videoErrorText: {
+    color: "#94a3b8",
+    fontSize: 14
   },
   viewerState: {
     alignItems: "center",

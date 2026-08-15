@@ -70,15 +70,33 @@ func main() {
 	thumbWorker.Start()
 	defer thumbWorker.Stop()
 
+	// Live backup progress: the worker broadcasts job events over a
+	// WebSocket so the dashboard updates in real time instead of polling.
+	hub := backup.NewHub()
+	worker.SetEventHook(hub.Broadcast)
+
 	mux := http.NewServeMux()
 	auth.RegisterRoutes(mux, store)
 	files.RegisterRoutes(mux, fileStore, store)
-	backup.RegisterRoutes(mux, backupStore, store)
+	backup.RegisterRoutes(mux, backupStore, store, hub)
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		auth.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
 	handler := auth.CORS(mux)
+
+	// HTTPS is optional: when BITBITES_TLS_CERT and BITBITES_TLS_KEY are set,
+	// the server serves over TLS (self-signed certs work fine on a LAN).
+	tlsCert := os.Getenv("BITBITES_TLS_CERT")
+	tlsKey := os.Getenv("BITBITES_TLS_KEY")
+	if tlsCert != "" && tlsKey != "" {
+		log.Printf("BitBites API listening on %s (TLS)", addr)
+		if err := http.ListenAndServeTLS(addr, tlsCert, tlsKey, handler); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
 	log.Printf("BitBites API listening on %s", addr)
 	if err := http.ListenAndServe(addr, handler); err != nil {
 		log.Fatal(err)

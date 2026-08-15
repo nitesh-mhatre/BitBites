@@ -255,6 +255,8 @@ func WriteError(w http.ResponseWriter, status int, message string) {
 
 func writeAuthError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, ErrAccountLocked):
+		WriteError(w, http.StatusTooManyRequests, "account temporarily locked after too many failed attempts")
 	case errors.Is(err, ErrInvalidCredentials):
 		WriteError(w, http.StatusUnauthorized, "invalid username or password")
 	case errors.Is(err, ErrUnauthenticated):

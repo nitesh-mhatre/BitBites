@@ -22,15 +22,25 @@ var (
 	ErrLastAdmin          = errors.New("cannot delete the last admin user")
 	ErrUserNotFound       = errors.New("user not found")
 	ErrSelfDemote         = errors.New("cannot change your own admin role")
+	ErrAccountLocked      = errors.New("account temporarily locked")
+)
+
+// Login rate limiting: after this many consecutive failed attempts the
+// account is locked for this long.
+const (
+	MaxLoginAttempts = 5
+	LockDuration     = 15 * time.Minute
 )
 
 type User struct {
-	ID             int       `json:"id"`
-	Username       string    `json:"username"`
-	PasswordHash   string    `json:"password_hash"`
-	IsAdmin        bool      `json:"is_admin"`
-	StorageQuotaMB int       `json:"storage_quota_mb"`
-	CreatedAt      time.Time `json:"created_at"`
+	ID             int        `json:"id"`
+	Username       string     `json:"username"`
+	PasswordHash   string     `json:"password_hash"`
+	IsAdmin        bool       `json:"is_admin"`
+	StorageQuotaMB int        `json:"storage_quota_mb"`
+	FailedAttempts int        `json:"failed_attempts"`
+	LockedUntil    *time.Time `json:"locked_until"`
+	CreatedAt      time.Time  `json:"created_at"`
 }
 
 type PublicUser struct {
@@ -69,6 +79,11 @@ var migrations = []string{
 	CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);`,
 	// v2: per-user storage quota in megabytes (0 = unlimited).
 	`ALTER TABLE users ADD COLUMN storage_quota_mb INTEGER NOT NULL DEFAULT 0;`,
+	// v3: login rate limiting. failed_attempts counts consecutive bad logins
+	// and locked_until (RFC3339, NULL = not locked) is when the account
+	// unlocks again after too many failures.
+	`ALTER TABLE users ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE users ADD COLUMN locked_until TEXT;`,
 }
 
 // legacyFileData mirrors the old JSON-backed store format so existing
@@ -89,7 +104,7 @@ type session struct {
 // set, wipes a user's backed-up file data; it is injected by the server so the
 // auth package does not depend on the files package.
 type Store struct {
-	db          *sql.DB
+	db           *sql.DB
 	dataResetter func(id int) (int, error)
 }
 
@@ -294,8 +309,46 @@ func (s *Store) Login(username, password string) (string, PublicUser, error) {
 	if err != nil {
 		return "", PublicUser{}, err
 	}
+
+	now := time.Now().UTC()
+	// A locked account is rejected regardless of password until the lock
+	// window passes.
+	if user.LockedUntil != nil && user.LockedUntil.After(now) {
+		return "", PublicUser{}, ErrAccountLocked
+	}
+
 	if !verifyPassword(user.PasswordHash, password) {
+		// Count the failure; too many lock the account. The attempt that
+		// crosses the threshold reports the lock so the client knows why.
+		attempts := user.FailedAttempts + 1
+		var lockedUntil any
+		locked := false
+		if attempts >= MaxLoginAttempts {
+			until := now.Add(LockDuration)
+			lockedUntil = formatTime(until)
+			attempts = 0
+			locked = true
+		}
+		if _, err := s.db.Exec(
+			"UPDATE users SET failed_attempts = ?, locked_until = ? WHERE id = ?",
+			attempts, lockedUntil, user.ID,
+		); err != nil {
+			return "", PublicUser{}, err
+		}
+		if locked {
+			return "", PublicUser{}, ErrAccountLocked
+		}
 		return "", PublicUser{}, ErrInvalidCredentials
+	}
+
+	// Successful login clears the failure counters.
+	if user.FailedAttempts != 0 || user.LockedUntil != nil {
+		if _, err := s.db.Exec(
+			"UPDATE users SET failed_attempts = 0, locked_until = NULL WHERE id = ?",
+			user.ID,
+		); err != nil {
+			return "", PublicUser{}, err
+		}
 	}
 
 	token, err := newToken()
@@ -304,7 +357,7 @@ func (s *Store) Login(username, password string) (string, PublicUser, error) {
 	}
 	if _, err := s.db.Exec(
 		"INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)",
-		token, user.ID, formatTime(time.Now().UTC()),
+		token, user.ID, formatTime(now),
 	); err != nil {
 		return "", PublicUser{}, err
 	}
@@ -322,7 +375,7 @@ func (s *Store) UserByToken(token string) (*User, error) {
 	}
 
 	user, err := s.userFromQuery(
-		`SELECT u.id, u.username, u.password_hash, u.is_admin, u.storage_quota_mb, u.created_at
+		`SELECT u.id, u.username, u.password_hash, u.is_admin, u.storage_quota_mb, u.created_at, u.failed_attempts, u.locked_until
 		 FROM users u JOIN sessions se ON se.user_id = u.id
 		 WHERE se.token = ?`,
 		token,
@@ -391,7 +444,7 @@ func (s *Store) DeleteUser(id int) error {
 // id. Changing a username enforces case-insensitive uniqueness, setting a
 // password re-hashes it, and demoting the last remaining admin is rejected.
 func (s *Store) UpdateUser(id int, update UserUpdate) (PublicUser, error) {
-	current, err := s.userFromQuery("SELECT id, username, password_hash, is_admin, storage_quota_mb, created_at FROM users WHERE id = ?", id)
+	current, err := s.userFromQuery("SELECT id, username, password_hash, is_admin, storage_quota_mb, created_at, failed_attempts, locked_until FROM users WHERE id = ?", id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PublicUser{}, ErrUserNotFound
 	}
@@ -484,7 +537,7 @@ func (s *Store) ResetUserData(id int) (int, error) {
 
 func (s *Store) userByUsername(username string) (User, error) {
 	return s.userFromQuery(
-		"SELECT id, username, password_hash, is_admin, storage_quota_mb, created_at FROM users WHERE username = ?",
+		"SELECT id, username, password_hash, is_admin, storage_quota_mb, created_at, failed_attempts, locked_until FROM users WHERE username = ?",
 		username,
 	)
 }
@@ -493,8 +546,10 @@ func (s *Store) userFromQuery(query string, args ...any) (User, error) {
 	var user User
 	var isAdmin int
 	var createdAt string
+	var lockedUntil sql.NullString
 	err := s.db.QueryRow(query, args...).Scan(
 		&user.ID, &user.Username, &user.PasswordHash, &isAdmin, &user.StorageQuotaMB, &createdAt,
+		&user.FailedAttempts, &lockedUntil,
 	)
 	if err != nil {
 		return User{}, err
@@ -505,6 +560,13 @@ func (s *Store) userFromQuery(query string, args ...any) (User, error) {
 		return User{}, fmt.Errorf("parse created_at: %w", err)
 	}
 	user.CreatedAt = parsed
+	if lockedUntil.Valid {
+		until, err := time.Parse(time.RFC3339Nano, lockedUntil.String)
+		if err != nil {
+			return User{}, fmt.Errorf("parse locked_until: %w", err)
+		}
+		user.LockedUntil = &until
+	}
 	return user, nil
 }
 

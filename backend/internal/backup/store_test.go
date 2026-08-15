@@ -16,6 +16,27 @@ func newTestStore(t *testing.T) *Store {
 	return store
 }
 
+func TestPauseResume(t *testing.T) {
+	store := newTestStore(t)
+
+	// New stores start unpaused.
+	if store.Paused() {
+		t.Fatal("expected store to start unpaused")
+	}
+	if err := store.SetPaused(true); err != nil {
+		t.Fatal(err)
+	}
+	if !store.Paused() {
+		t.Fatal("expected store paused")
+	}
+	if err := store.SetPaused(false); err != nil {
+		t.Fatal(err)
+	}
+	if store.Paused() {
+		t.Fatal("expected store resumed")
+	}
+}
+
 func TestCreateJobEnqueuesItems(t *testing.T) {
 	store := newTestStore(t)
 

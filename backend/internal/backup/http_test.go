@@ -24,7 +24,7 @@ func newTestServer(t *testing.T) (*auth.Store, *Store, *http.ServeMux) {
 
 	mux := http.NewServeMux()
 	auth.RegisterRoutes(mux, authStore)
-	RegisterRoutes(mux, backupStore, authStore)
+	RegisterRoutes(mux, backupStore, authStore, nil)
 	return authStore, backupStore, mux
 }
 
