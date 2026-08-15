@@ -1472,7 +1472,7 @@ type TileMode = "normal" | "random";
 
 // Tile sizing is driven by two settings: a Normal/Random mode toggle (in
 // Settings) and a continuous scale changed by pinching the gallery grid.
-const MIN_TILE_SCALE = 0.6;
+const MIN_TILE_SCALE = 0.4;
 const MAX_TILE_SCALE = 1.6;
 
 // tileSeed hashes an id so the "random" tile layout stays stable across
@@ -1486,12 +1486,16 @@ function tileSeed(value: string | number) {
   return hash >>> 0;
 }
 
-// scaleToTileWidth converts a pinch scale to a cell width percentage: 0.6 →
-// three per row, 1.0 → two per row, 1.6 → one per row.
+// scaleToTileWidth converts a pinch scale to a cell width percentage:
+// 0.4 → four per row, 0.6 → three per row, 1.0 → two per row, 1.6 → one per row.
 function scaleToTileWidth(scale: number): number {
+  if (scale <= 0.6) {
+    // 0.4 → 24%, 0.6 → 31.5% (four per row down to three per row).
+    return 24 + ((scale - MIN_TILE_SCALE) / (0.6 - MIN_TILE_SCALE)) * (31.5 - 24);
+  }
   if (scale <= 1) {
     // 0.6 → 31.5%, 1.0 → 48% (three per row down to two per row).
-    return 31.5 + ((scale - MIN_TILE_SCALE) / (1 - MIN_TILE_SCALE)) * (48 - 31.5);
+    return 31.5 + ((scale - 0.6) / (1 - 0.6)) * (48 - 31.5);
   }
   // 1.0 → 48%, 1.6 → 100% (two per row up to a single column).
   return 48 + ((scale - 1) / (MAX_TILE_SCALE - 1)) * 52;
@@ -1519,7 +1523,7 @@ function tileLayoutFor(
       { width: 31.5, aspectRatio: 0.85 }
     ];
     const pattern = patterns[tileSeed(seed) % patterns.length];
-    const scaled = Math.min(100, pattern.width * scale);
+    const scaled = Math.min(100, Math.max(20, pattern.width * scale));
     return { width: `${scaled}%`, aspectRatio: pattern.aspectRatio };
   }
   return { width: `${scaleToTileWidth(scale)}%`, aspectRatio: 1 };
@@ -2476,67 +2480,69 @@ function GalleryScreen({
             </View>
           </>
         ) : (
-          <>
-            <View style={styles.galleryTitleRow}>
-              <View>
-                <Text style={styles.adminTitle}>Gallery</Text>
-                <Text style={styles.gallerySubtitle}>
-                  {serverMedia.length} {serverMedia.length === 1 ? "photo" : "photos"} ·{" "}
-                  {formatBytes(totalBytes)} used
+          <View style={styles.galleryHeaderColumn}>
+            <Text style={styles.adminTitle}>Gallery</Text>
+            <View style={styles.galleryTabRow}>
+              <View style={styles.galleryTabSide}>
+                <Text style={styles.galleryCount}>
+                  {serverMedia.length} {serverMedia.length === 1 ? "media" : "media"} ·{" "}
+                  {formatBytes(totalBytes)}
                 </Text>
               </View>
-              {!protectionLoading && protection ? (
-                <Pressable
-                  accessibilityLabel={
-                    bannerOk
-                      ? "Everything backed up"
-                      : bannerPending
-                        ? "Back up pending photos"
-                        : "Some files need attention"
-                  }
-                  accessibilityRole="button"
-                  disabled={syncingNow || bannerOk}
-                  onPress={backupPendingNow}
-                  style={({ pressed }) => [styles.backupStatusBadge, pressed && styles.pressed]}
-                >
-                  <Ionicons
-                    color={
-                      bannerOk ? theme.colors.success : bannerPending ? theme.colors.warning : theme.colors.danger
-                    }
-                    name={
-                      bannerOk
-                        ? "checkmark-circle"
-                        : bannerPending
-                          ? "cloud-upload"
-                          : "alert-circle"
-                    }
-                    size={20}
-                  />
-                  {bannerPending ? (
-                    <Text style={styles.backupStatusCount}>{localPending.length}</Text>
-                  ) : null}
-                </Pressable>
-              ) : null}
-            </View>
-            <View style={styles.galleryTabs}>
-              {["Photos", "Albums"].map((label, index) => (
-                <Pressable
-                  key={label}
-                  onPress={() => goToCard(index)}
-                  style={[styles.galleryTab, cardIndex === index && styles.galleryTabActive]}
-                >
-                  <Text
-                    style={[
-                      styles.galleryTabText,
-                      cardIndex === index && styles.galleryTabTextActive
-                    ]}
+              <View style={styles.galleryTabs}>
+                {["Photos", "Albums"].map((label, index) => (
+                  <Pressable
+                    key={label}
+                    onPress={() => goToCard(index)}
+                    style={[styles.galleryTab, cardIndex === index && styles.galleryTabActive]}
                   >
-                    {label}
-                  </Text>
-                </Pressable>
-              ))}
+                    <Text
+                      style={[
+                        styles.galleryTabText,
+                        cardIndex === index && styles.galleryTabTextActive
+                      ]}
+                    >
+                      {label}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+              <View style={[styles.galleryTabSide, styles.galleryTabSideRight]}>
+                {!protectionLoading && protection ? (
+                  <Pressable
+                    accessibilityLabel={
+                      bannerOk
+                        ? "Everything backed up"
+                        : bannerPending
+                          ? "Back up pending photos"
+                          : "Some files need attention"
+                    }
+                    accessibilityRole="button"
+                    disabled={syncingNow || bannerOk}
+                    onPress={backupPendingNow}
+                    style={({ pressed }) => [styles.backupStatusBadge, pressed && styles.pressed]}
+                  >
+                    <Ionicons
+                      color={
+                        bannerOk ? theme.colors.success : bannerPending ? theme.colors.warning : theme.colors.danger
+                      }
+                      name={
+                        bannerOk
+                          ? "checkmark-circle"
+                          : bannerPending
+                            ? "cloud-upload"
+                            : "alert-circle"
+                      }
+                      size={20}
+                    />
+                    {bannerPending ? (
+                      <Text style={styles.backupStatusCount}>{localPending.length}</Text>
+                    ) : null}
+                  </Pressable>
+                ) : null}
+              </View>
             </View>
-          </>
+          </View>
         )}
       </View>
 
@@ -5455,11 +5461,26 @@ const createStyles = (theme: Theme) => {
     flexDirection: "row",
     justifyContent: "space-between"
   },
-  galleryTitleRow: {
+  galleryHeaderColumn: {
+    flex: 1,
+    gap: 10
+  },
+  galleryCount: {
+    color: theme.colors.textSecondary,
+    fontSize: 14,
+    fontWeight: "600"
+  },
+  galleryTabRow: {
     alignItems: "center",
     flexDirection: "row",
-    justifyContent: "space-between",
     width: "100%"
+  },
+  galleryTabSide: {
+    alignItems: "flex-start",
+    flex: 1
+  },
+  galleryTabSideRight: {
+    alignItems: "flex-end"
   },
   gallerySubtitle: {
     color: theme.colors.textSecondary,
